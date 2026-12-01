@@ -1,0 +1,470 @@
+mod pricing;
+mod usage;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, TransactionBehavior, params};
+use tokio::sync::mpsc;
+
+use crate::config::{Config, Protocol, Storage};
+pub use usage::{Usage, UsageObserver};
+
+const QUEUE_CAPACITY: usize = 1_024;
+const MAX_BATCH_SIZE: usize = 64;
+const HEALTH_LEASE_MS: i64 = 10_000;
+
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS requests (
+        id INTEGER PRIMARY KEY,
+        recorded_at INTEGER NOT NULL,
+        provider TEXT NOT NULL,
+        protocol TEXT NOT NULL,
+        model TEXT NOT NULL,
+        session_id TEXT,
+        status INTEGER,
+        failed INTEGER NOT NULL,
+        latency_ms INTEGER NOT NULL,
+        bytes_before INTEGER,
+        bytes_after INTEGER,
+        estimated_tokens_saved INTEGER,
+        estimated_savings_usd REAL,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        cache_read_input_tokens INTEGER,
+        cache_creation_input_tokens INTEGER,
+        cost_usd REAL,
+        provider_health TEXT
+    );
+    CREATE INDEX IF NOT EXISTS requests_recorded_at ON requests(recorded_at);
+    CREATE INDEX IF NOT EXISTS requests_provider_recorded_at ON requests(provider, recorded_at);
+    CREATE INDEX IF NOT EXISTS requests_session_recorded_at ON requests(session_id, recorded_at)
+        WHERE session_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS live_provider_health (
+        instance TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        state TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (instance, provider)
+    );
+    CREATE INDEX IF NOT EXISTS live_provider_health_expires ON live_provider_health(expires_at_ms);
+";
+
+pub fn default_db_path() -> Result<PathBuf> {
+    Ok(Config::default_dir()?.join("telemetry.sqlite3"))
+}
+
+pub struct RequestMetrics {
+    pub provider: String,
+    pub protocol: Protocol,
+    pub model: String,
+    pub session_id: Option<String>,
+    pub status: Option<u16>,
+    pub failed: bool,
+    pub latency: Duration,
+    pub compression: Option<(usize, usize)>,
+    pub usage: Option<Usage>,
+    pub provider_health: Option<String>,
+    pub official_provider: bool,
+}
+
+#[derive(Clone)]
+pub struct Telemetry {
+    sender: mpsc::Sender<Message>,
+    dropped: Arc<AtomicU64>,
+    stopping: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct ProviderHealth {
+    pub provider: String,
+    pub state: &'static str,
+}
+
+enum Message {
+    Request(Box<TimedRequest>),
+    Health {
+        instance: String,
+        snapshot: Vec<ProviderHealth>,
+        expires_at_ms: i64,
+    },
+    RemoveHealth(String),
+    Storage(Storage),
+    Shutdown,
+}
+
+struct TimedRequest {
+    recorded_at: i64,
+    metrics: RequestMetrics,
+}
+
+impl Telemetry {
+    pub fn start(path: &Path) -> Result<(Self, JoinHandle<()>)> {
+        Self::start_with_storage(path, &Storage::default())
+    }
+
+    pub fn start_with_storage(path: &Path, storage: &Storage) -> Result<(Self, JoinHandle<()>)> {
+        if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Could not create {}", parent.display()))?;
+        }
+        let mut connection = Connection::open(path)
+            .with_context(|| format!("Could not open telemetry database {}", path.display()))?;
+        connection.busy_timeout(Duration::from_secs(3))?;
+        let auto_vacuum: u64 =
+            connection.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+        if auto_vacuum != 2 {
+            connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
+        connection.pragma_update(None, "journal_size_limit", 4 * 1024 * 1024)?;
+        connection.execute_batch(SCHEMA)?;
+
+        let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped_for_writer = Arc::clone(&dropped);
+        let mut storage = storage.clone();
+        let writer = thread::Builder::new().name("slimgate-telemetry".into()).spawn(move || {
+            maintain_database(&mut connection, &storage);
+            let mut batch = Vec::with_capacity(MAX_BATCH_SIZE);
+            let mut last_maintenance = std::time::Instant::now();
+            while let Some(message) = receiver.blocking_recv() {
+                let mut messages = Some(message);
+                for _ in 0..MAX_BATCH_SIZE {
+                    let Some(message) = messages.take().or_else(|| receiver.try_recv().ok()) else { break };
+                    let result = match message {
+                        Message::Request(entry) => { batch.push(*entry); Ok(()) }
+                        Message::Health { instance, snapshot, expires_at_ms } => write_health(&mut connection, &instance, &snapshot, expires_at_ms),
+                        Message::RemoveHealth(instance) => connection.execute("DELETE FROM live_provider_health WHERE instance = ?1", [instance]).map(|_| ()),
+                        Message::Storage(settings) => { storage = settings; maintain_database(&mut connection, &storage); last_maintenance = std::time::Instant::now(); Ok(()) }
+                        Message::Shutdown => { receiver.close(); Ok(()) }
+                    };
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "Could not update telemetry");
+                    }
+                }
+                if !batch.is_empty() && let Err(error) = write_batch(&mut connection, &batch, &storage) {
+                    tracing::warn!(%error, records = batch.len(), "Could not write telemetry batch");
+                }
+                batch.clear();
+                if last_maintenance.elapsed() >= Duration::from_secs(60) {
+                    maintain_database(&mut connection, &storage);
+                    last_maintenance = std::time::Instant::now();
+                }
+                let dropped = dropped_for_writer.swap(0, Ordering::Relaxed);
+                if dropped > 0 {
+                    tracing::warn!(records = dropped, "Telemetry queue reached capacity");
+                }
+            }
+            if let Err(error) = connection.execute_batch("PRAGMA wal_checkpoint(PASSIVE)") {
+                tracing::debug!(%error, "Could not checkpoint the telemetry database");
+            }
+        })?;
+        Ok((
+            Self {
+                sender,
+                dropped,
+                stopping: Arc::new(AtomicBool::new(false)),
+            },
+            writer,
+        ))
+    }
+
+    pub fn record(&self, metrics: RequestMetrics) {
+        if !self.stopping.load(Ordering::Acquire)
+            && self
+                .sender
+                .try_send(Message::Request(Box::new(TimedRequest {
+                    recorded_at: unix_millis() / 1000,
+                    metrics,
+                })))
+                .is_err()
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn publish_health(&self, instance: &str, snapshot: Vec<ProviderHealth>) {
+        let _ = self.sender.try_send(Message::Health {
+            instance: instance.into(),
+            snapshot,
+            expires_at_ms: unix_millis().saturating_add(HEALTH_LEASE_MS),
+        });
+    }
+
+    pub async fn update_storage(&self, storage: &Storage) {
+        let _ = self.sender.send(Message::Storage(storage.clone())).await;
+    }
+
+    pub async fn remove_health(&self, instance: &str) {
+        let _ = self
+            .sender
+            .send(Message::RemoveHealth(instance.into()))
+            .await;
+    }
+
+    /// Close the queue and flush accepted records even if cloned senders still exist.
+    pub async fn shutdown(&self) {
+        if !self.stopping.load(Ordering::Acquire)
+            && let Ok(permit) = self.sender.reserve().await
+            && !self.stopping.swap(true, Ordering::AcqRel)
+        {
+            permit.send(Message::Shutdown);
+        }
+    }
+}
+
+fn unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| as_i64(elapsed.as_millis()))
+        .unwrap_or(0)
+}
+
+fn write_health(
+    connection: &mut Connection,
+    instance: &str,
+    snapshot: &[ProviderHealth],
+    expires_at_ms: i64,
+) -> rusqlite::Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "DELETE FROM live_provider_health WHERE instance = ?1",
+        [instance],
+    )?;
+    {
+        let mut insert = transaction
+            .prepare_cached("INSERT INTO live_provider_health VALUES (?1, ?2, ?3, ?4)")?;
+        for entry in snapshot {
+            insert.execute(params![
+                instance,
+                entry.provider,
+                entry.state,
+                expires_at_ms
+            ])?;
+        }
+    }
+    transaction.commit()
+}
+
+fn enforce_row_limit(connection: &Connection, storage: &Storage) -> rusqlite::Result<()> {
+    connection.execute(
+        "DELETE FROM requests WHERE id <= (SELECT MAX(id) FROM requests) - ?1",
+        [as_i64(storage.telemetry_max_rows)],
+    )?;
+    Ok(())
+}
+
+fn maintain_database(connection: &mut Connection, storage: &Storage) {
+    let now = unix_millis();
+    let cutoff = (now / 1000).saturating_sub(as_i64(
+        storage.telemetry_retention_days.saturating_mul(86400),
+    ));
+    let maintenance = || -> rusqlite::Result<()> {
+        connection.execute("DELETE FROM requests WHERE recorded_at < ?1", [cutoff])?;
+        enforce_row_limit(connection, storage)?;
+        connection.execute(
+            "DELETE FROM live_provider_health WHERE expires_at_ms < ?1",
+            [now],
+        )?;
+        let pages: u64 = connection.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+        if pages > 0 {
+            let mode: u64 = connection.pragma_query_value(None, "auto_vacuum", |row| row.get(0))?;
+            if mode == 2 {
+                connection.execute_batch("PRAGMA incremental_vacuum(256)")?;
+            } else if pages > 256 {
+                // Existing databases need one full vacuum to enable incremental reclamation.
+                connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+                connection.execute_batch("VACUUM")?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(error) = maintenance() {
+        tracing::warn!(%error, "Could not maintain telemetry storage");
+    }
+}
+
+fn write_batch(
+    connection: &mut Connection,
+    batch: &[TimedRequest],
+    storage: &Storage,
+) -> rusqlite::Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut insert = transaction.prepare_cached(
+            "INSERT INTO requests (
+            recorded_at, provider, protocol, model, session_id, status, failed, latency_ms,
+            bytes_before, bytes_after, estimated_tokens_saved, estimated_savings_usd,
+            input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+            cost_usd, provider_health
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+        )?;
+        for entry in batch {
+            let metrics = &entry.metrics;
+            let (cost, savings) = pricing::amounts(metrics);
+            let usage = metrics.usage.as_ref();
+            let model = usage
+                .and_then(|usage| usage.model.as_deref())
+                .unwrap_or(&metrics.model);
+            let (before, after, tokens) =
+                metrics
+                    .compression
+                    .map_or((None, None, None), |(before, after)| {
+                        (
+                            Some(as_i64(before)),
+                            Some(as_i64(after)),
+                            Some(as_i64(estimated_tokens_saved(before, after))),
+                        )
+                    });
+            insert.execute(params![
+                entry.recorded_at,
+                metrics.provider,
+                match metrics.protocol {
+                    Protocol::Anthropic => "anthropic",
+                    Protocol::OpenAi => "openai",
+                },
+                model,
+                metrics.session_id,
+                metrics.status,
+                metrics.failed,
+                as_i64(metrics.latency.as_millis()),
+                before,
+                after,
+                tokens,
+                savings,
+                usage.and_then(|usage| usage.input_tokens).map(as_i64),
+                usage.and_then(|usage| usage.output_tokens).map(as_i64),
+                usage
+                    .and_then(|usage| usage.cache_read_input_tokens)
+                    .map(as_i64),
+                usage
+                    .and_then(|usage| usage.cache_creation_input_tokens)
+                    .map(as_i64),
+                cost,
+                metrics.provider_health,
+            ])?;
+        }
+    }
+    enforce_row_limit(&transaction, storage)?;
+    transaction.commit()
+}
+
+fn as_i64(value: impl TryInto<i64>) -> i64 {
+    value.try_into().unwrap_or(i64::MAX)
+}
+
+fn estimated_tokens_saved(before: usize, after: usize) -> usize {
+    before.saturating_sub(after) / 4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_drains_accepted_records_and_enforces_both_retention_limits() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("metrics.sqlite3");
+        {
+            let database = Connection::open(&path)?;
+            database.execute_batch(SCHEMA)?;
+            database.execute("INSERT INTO requests (recorded_at,provider,protocol,model,failed,latency_ms) VALUES (0,'old','openai','gpt',0,1)", [])?;
+        }
+        let storage = Storage {
+            telemetry_retention_days: 1,
+            telemetry_max_rows: 2,
+            ..Storage::default()
+        };
+        let (telemetry, writer) = Telemetry::start_with_storage(&path, &storage)?;
+        let escaped_sender = telemetry.clone();
+        for index in 0..4 {
+            telemetry.record(RequestMetrics {
+                provider: "current".into(),
+                protocol: Protocol::OpenAi,
+                model: format!("gpt-{index}"),
+                session_id: None,
+                status: Some(200),
+                failed: false,
+                latency: Duration::ZERO,
+                compression: None,
+                usage: None,
+                provider_health: None,
+                official_provider: false,
+            });
+        }
+        telemetry.publish_health(
+            "instance",
+            vec![ProviderHealth {
+                provider: "current".into(),
+                state: "closed",
+            }],
+        );
+        telemetry.remove_health("instance").await;
+        telemetry.shutdown().await;
+        tokio::task::spawn_blocking(move || writer.join().unwrap()).await?;
+        drop(escaped_sender);
+        let database = Connection::open(path)?;
+        let models = database
+            .prepare("SELECT model FROM requests ORDER BY id")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(models, ["gpt-2", "gpt-3"]);
+        assert_eq!(
+            database.query_row("SELECT COUNT(*) FROM live_provider_health", [], |row| row
+                .get::<_, i64>(
+                0
+            ))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stores_cost_and_session_without_recording_request_body() -> Result<()> {
+        let mut connection = Connection::open_in_memory()?;
+        connection.execute_batch(SCHEMA)?;
+        let mut observer = UsageObserver::new(Protocol::Anthropic, false);
+        observer.push(
+            br#"{"model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":2}}"#,
+        );
+        write_batch(
+            &mut connection,
+            &[TimedRequest {
+                recorded_at: 100,
+                metrics: RequestMetrics {
+                    provider: "main".into(),
+                    protocol: Protocol::Anthropic,
+                    model: "claude-sonnet-4-6".into(),
+                    session_id: Some("local-session".into()),
+                    status: Some(200),
+                    failed: false,
+                    latency: Duration::from_millis(65),
+                    compression: Some((80, 20)),
+                    usage: observer.finish(),
+                    provider_health: Some("Closed".into()),
+                    official_provider: true,
+                },
+            }],
+            &Storage::default(),
+        )?;
+        let (id, latency, tokens, cost): (String, i64, i64, f64) = connection.query_row(
+            "SELECT session_id, latency_ms, estimated_tokens_saved, cost_usd FROM requests",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        assert_eq!((id.as_str(), latency, tokens), ("local-session", 65, 15));
+        assert!((cost - 0.00006).abs() < 1e-12);
+        Ok(())
+    }
+}

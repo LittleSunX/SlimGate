@@ -1,0 +1,257 @@
+use std::{
+    env, fs,
+    io::Write,
+    net::{SocketAddr, TcpStream},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
+
+use axum::{Json, Router, routing::post};
+use serde_json::Value;
+use tempfile::NamedTempFile;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    net::TcpListener,
+    process::Command,
+    time::{sleep, timeout},
+};
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+const AGENT_EXIT: i32 = 37;
+const AGENT_DIRECTORY: &str = "SLIMGATE_CLI_TEST_AGENT_DIRECTORY";
+
+fn cli(data: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_slimgate"));
+    command
+        .arg("--data-dir")
+        .arg(data)
+        .args(["--lang", "en"])
+        .env("NO_PROXY", "127.0.0.1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+#[tokio::test]
+async fn init_writes_a_configuration_once() -> anyhow::Result<()> {
+    let data = tempfile::tempdir()?;
+    let mut command = cli(data.path());
+    command
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .args(["init", "--protocol", "both"]);
+    let result = timeout(STARTUP_TIMEOUT, command.output()).await??;
+    assert!(result.status.success(), "{result:?}");
+
+    let config_path = data.path().join("config.yaml");
+    let initial = fs::read(&config_path)?;
+    let config = slimgate::config::Config::load(&config_path)?;
+    assert_eq!(config.providers.len(), 2);
+
+    let mut command = cli(data.path());
+    command.args(["init", "--protocol", "openai"]);
+    let result = timeout(STARTUP_TIMEOUT, command.output()).await??;
+    assert!(!result.status.success(), "{result:?}");
+    assert_eq!(fs::read(config_path)?, initial);
+    Ok(())
+}
+
+fn configuration(upstream: SocketAddr, model: &str) -> String {
+    format!(
+        "server: {{listen: '127.0.0.1:0'}}\nproviders: [{{name: local, protocol: openai, base_url: 'http://{upstream}', model_map: {{test-model: {model}}}}}]\n"
+    )
+}
+
+fn watched_config(scratch: &Path) -> std::io::Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let directory = scratch.join("config");
+    fs::create_dir(&directory)?;
+    let actual = directory.join("config.yaml");
+    #[cfg(unix)]
+    let requested = {
+        let alias = scratch.join("alias");
+        std::os::unix::fs::symlink(&directory, &alias)?;
+        alias.join("config.yaml")
+    };
+    #[cfg(windows)]
+    let requested = directory.join("Config.yaml");
+    #[cfg(not(any(unix, windows)))]
+    let requested = actual.clone();
+    Ok((actual, requested))
+}
+
+#[tokio::test]
+async fn detached_start_reports_readiness_and_reloads_replaced_config() -> anyhow::Result<()> {
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_address = upstream.local_addr()?;
+    tokio::spawn(async move {
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move { Json(body) }),
+        );
+        axum::serve(upstream, router).await.unwrap();
+    });
+
+    let scratch = tempfile::tempdir()?;
+    let (actual, requested) = watched_config(scratch.path())?;
+    fs::write(&actual, configuration(upstream_address, "before"))?;
+    let mut launcher = cli(&scratch.path().join("data"))
+        .arg("--config")
+        .arg(requested)
+        .args(["start", "--background"])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdout = BufReader::new(launcher.stdout.take().unwrap());
+    let mut ready = String::new();
+    timeout(STARTUP_TIMEOUT, stdout.read_line(&mut ready)).await??;
+    let (_, details) = ready
+        .split_once("SlimGate is listening at ")
+        .ok_or_else(|| anyhow::anyhow!("missing readiness line: {ready:?}"))?;
+    let (address, pid) = details
+        .split_once(" (PID ")
+        .ok_or_else(|| anyhow::anyhow!("missing address and PID: {ready:?}"))?;
+    let daemon = Daemon(pid.split(')').next().unwrap_or_default().parse()?);
+    let address: SocketAddr = address.parse()?;
+    assert!(timeout(STARTUP_TIMEOUT, launcher.wait()).await??.success());
+    let mut remaining = String::new();
+    timeout(
+        Duration::from_secs(5),
+        stdout.read_to_string(&mut remaining),
+    )
+    .await??;
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let fetch_model = || async {
+        let response = client
+            .post(format!("http://{address}/v1/chat/completions"))
+            .header("content-type", "application/json")
+            .body(r#"{"model":"test-model"}"#)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        let json: Value = serde_json::from_str(&response)?;
+        Ok::<_, anyhow::Error>(json["model"].as_str().unwrap_or_default().to_owned())
+    };
+    assert_eq!(fetch_model().await?, "before");
+
+    let mut replacement = NamedTempFile::new_in(actual.parent().unwrap())?;
+    replacement.write_all(configuration(upstream_address, "after").as_bytes())?;
+    replacement.persist(actual)?;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if fetch_model().await? == "after" {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await??;
+    drop(daemon);
+    timeout(Duration::from_secs(5), async {
+        while tokio::net::TcpStream::connect(address).await.is_ok() {
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+struct Daemon(u32);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        // The PID is read from our own launcher's readiness message.
+        unsafe {
+            libc::kill(self.0 as libc::pid_t, libc::SIGTERM);
+        }
+        #[cfg(windows)]
+        let _ = std::process::Command::new("taskkill.exe")
+            .args(["/PID", &self.0.to_string(), "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[tokio::test]
+async fn wrap_propagates_proxy_urls_and_preserves_an_interactive_agent() -> anyhow::Result<()> {
+    let data = tempfile::tempdir()?;
+    fs::write(
+        data.path().join("config.yaml"),
+        configuration("127.0.0.1:1".parse()?, "unused"),
+    )?;
+    let mut command = cli(data.path());
+    command
+        .env(AGENT_DIRECTORY, data.path())
+        .env("ANTHROPIC_BASE_URL", "http://old-anthropic.example")
+        .env("OPENAI_BASE_URL", "http://old-openai.example/v1")
+        .args(["wrap", "--"])
+        .arg(env::current_exe()?)
+        .args(["--ignored", "--exact", "wrapped_agent_fixture"]);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut wrapper = command.spawn()?;
+
+    let ready = data.path().join("agent-ready");
+    let address_path = data.path().join("agent-proxy-address");
+    wait_for_file(&ready).await?;
+    let address: SocketAddr = fs::read_to_string(address_path)?.parse()?;
+    #[cfg(unix)]
+    {
+        let group = wrapper.id().unwrap() as libc::pid_t;
+        // The wrapper and fixture form an isolated foreground process group.
+        assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
+        wait_for_file(&data.path().join("agent-interrupted")).await?;
+        sleep(Duration::from_millis(2300)).await;
+        assert!(wrapper.try_wait()?.is_none(), "Ctrl+C stopped the agent");
+    }
+    fs::write(data.path().join("agent-exit"), [])?;
+    let status = timeout(STARTUP_TIMEOUT, wrapper.wait()).await??;
+    assert_eq!(status.code(), Some(AGENT_EXIT));
+    assert!(TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_err());
+    Ok(())
+}
+
+async fn wait_for_file(path: &Path) -> Result<(), tokio::time::error::Elapsed> {
+    timeout(STARTUP_TIMEOUT, async {
+        while !path.is_file() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "run only as the child in the wrap integration test"]
+async fn wrapped_agent_fixture() {
+    let directory = std::path::PathBuf::from(env::var_os(AGENT_DIRECTORY).unwrap());
+    let base = env::var("ANTHROPIC_BASE_URL").unwrap();
+    let address: SocketAddr = base.strip_prefix("http://").unwrap().parse().unwrap();
+    assert!(address.ip().is_loopback());
+    assert_eq!(env::var("OPENAI_BASE_URL").unwrap(), format!("{base}/v1"));
+    TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+    #[cfg(unix)]
+    let mut interrupt =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
+    fs::write(directory.join("agent-proxy-address"), address.to_string()).unwrap();
+    fs::write(directory.join("agent-ready"), []).unwrap();
+
+    #[cfg(unix)]
+    {
+        assert!(
+            timeout(STARTUP_TIMEOUT, interrupt.recv())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        fs::write(directory.join("agent-interrupted"), []).unwrap();
+    }
+    wait_for_file(&directory.join("agent-exit")).await.unwrap();
+    std::process::exit(AGENT_EXIT);
+}

@@ -1,0 +1,333 @@
+use std::borrow::Cow;
+
+use serde::Deserialize;
+
+use crate::config::Protocol;
+
+const MAX_OBSERVED_PAYLOAD: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub(super) cache_write_5m: Option<u64>,
+    pub(super) cache_write_1h: Option<u64>,
+    pub(super) openai_cache_writes: Option<OpenAiCacheWrites>,
+    pub(super) model: Option<String>,
+    pub(super) nonstandard_pricing: bool,
+}
+
+pub struct UsageObserver {
+    protocol: Protocol,
+    body: Observation,
+    usage: Usage,
+}
+
+enum Observation {
+    Sse(SseFrames),
+    Json(Option<Vec<u8>>),
+}
+
+impl UsageObserver {
+    pub fn new(protocol: Protocol, is_sse: bool) -> Self {
+        Self {
+            protocol,
+            body: if is_sse {
+                Observation::Sse(SseFrames::default())
+            } else {
+                Observation::Json(Some(Vec::new()))
+            },
+            usage: Usage::default(),
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) {
+        match &mut self.body {
+            Observation::Sse(frames) => {
+                frames.push(chunk, |event| self.usage.observe(self.protocol, event));
+            }
+            Observation::Json(data) => {
+                if let Some(buffer) = data {
+                    if chunk.len() <= MAX_OBSERVED_PAYLOAD.saturating_sub(buffer.len()) {
+                        buffer.extend_from_slice(chunk);
+                    } else {
+                        *data = None;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> Option<Usage> {
+        if let Observation::Json(Some(data)) = self.body {
+            self.usage.observe(self.protocol, &data);
+        }
+        let has_usage = self.usage.input_tokens.is_some()
+            || self.usage.output_tokens.is_some()
+            || self.usage.cache_read_input_tokens.is_some()
+            || self.usage.cache_creation_input_tokens.is_some();
+        has_usage.then_some(self.usage)
+    }
+}
+
+#[derive(Default)]
+struct SseFrames {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    after_cr: bool,
+    read_first_line: bool,
+    skipped_line: bool,
+    skipped_event: bool,
+}
+
+impl SseFrames {
+    fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(&[u8])) {
+        for segment in bytes.split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
+            let Some((&last, content)) = segment.split_last() else {
+                continue;
+            };
+            if std::mem::take(&mut self.after_cr) && segment == b"\n" {
+                continue;
+            }
+            let line_ending = matches!(last, b'\r' | b'\n');
+            let fragment = if line_ending { content } else { segment };
+            if !self.skipped_line
+                && fragment.len() <= MAX_OBSERVED_PAYLOAD.saturating_sub(self.line.len())
+            {
+                self.line.extend_from_slice(fragment);
+            } else {
+                self.skipped_line = true;
+                self.skipped_event = true;
+            }
+            if line_ending {
+                self.after_cr = last == b'\r';
+                self.finish_line(&mut emit);
+            }
+        }
+    }
+
+    fn finish_line(&mut self, emit: &mut impl FnMut(&[u8])) {
+        let mut line = self.line.as_slice();
+        if !self.read_first_line {
+            self.read_first_line = true;
+            line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+        }
+        if line.is_empty() && !self.skipped_line {
+            if !self.skipped_event && !self.data.is_empty() {
+                emit(&self.data);
+            }
+            self.data.clear();
+            self.skipped_event = false;
+        } else if !self.skipped_event
+            && let Some(value) = line.strip_prefix(b"data:")
+        {
+            let value = value.strip_prefix(b" ").unwrap_or(value);
+            if value.len() < MAX_OBSERVED_PAYLOAD.saturating_sub(self.data.len()) {
+                self.data.extend_from_slice(value);
+                self.data.push(b'\n');
+            } else {
+                self.skipped_event = true;
+            }
+        }
+        self.line.clear();
+        self.skipped_line = false;
+    }
+}
+
+#[derive(Deserialize)]
+struct Frame<'a> {
+    #[serde(borrow)]
+    model: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    service_tier: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    usage: Option<WireUsage<'a>>,
+    #[serde(borrow)]
+    message: Option<Envelope<'a>>,
+    #[serde(borrow)]
+    response: Option<Envelope<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    #[serde(borrow)]
+    model: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    service_tier: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    usage: Option<WireUsage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct WireUsage<'a> {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_creation: Option<CacheCreation>,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    prompt_tokens_details: Option<InputDetails>,
+    input_tokens_details: Option<InputDetails>,
+    completion_tokens_details: Option<OutputDetails>,
+    output_tokens_details: Option<OutputDetails>,
+    #[serde(borrow)]
+    service_tier: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    inference_geo: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    speed: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct CacheCreation {
+    ephemeral_5m_input_tokens: Option<u64>,
+    ephemeral_1h_input_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct InputDetails {
+    cached_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    cache_write_tokens_details: Option<OpenAiCacheWrites>,
+    audio_tokens: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub(super) struct OpenAiCacheWrites {
+    pub(super) ttl_30m_tokens: Option<u64>,
+    pub(super) ttl_12h_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct OutputDetails {
+    audio_tokens: Option<u64>,
+}
+
+impl Usage {
+    fn observe(&mut self, protocol: Protocol, payload: &[u8]) {
+        let Ok(event) = serde_json::from_slice::<Frame<'_>>(payload) else {
+            return;
+        };
+        let envelope = event.message.or(event.response).unwrap_or(Envelope {
+            model: event.model,
+            service_tier: event.service_tier,
+            usage: event.usage,
+        });
+        if let Some(model) = envelope.model
+            && self.model.as_deref() != Some(model.as_ref())
+        {
+            self.model = Some(model.into_owned());
+        }
+        self.nonstandard_pricing |= is_nonstandard_tier(envelope.service_tier.as_deref());
+        let Some(usage) = envelope.usage else { return };
+        self.nonstandard_pricing |= is_nonstandard_tier(usage.service_tier.as_deref())
+            || usage.speed.is_some_and(|speed| speed != "standard")
+            || usage.inference_geo.is_some_and(|geo| geo != "global");
+        match protocol {
+            Protocol::Anthropic => {
+                update(&mut self.input_tokens, usage.input_tokens);
+                update(&mut self.output_tokens, usage.output_tokens);
+                update(
+                    &mut self.cache_read_input_tokens,
+                    usage.cache_read_input_tokens,
+                );
+                update(
+                    &mut self.cache_creation_input_tokens,
+                    usage.cache_creation_input_tokens,
+                );
+                if let Some(cache) = usage.cache_creation {
+                    update(&mut self.cache_write_5m, cache.ephemeral_5m_input_tokens);
+                    update(&mut self.cache_write_1h, cache.ephemeral_1h_input_tokens);
+                }
+            }
+            Protocol::OpenAi => {
+                update(
+                    &mut self.input_tokens,
+                    usage.prompt_tokens.or(usage.input_tokens),
+                );
+                update(
+                    &mut self.output_tokens,
+                    usage.completion_tokens.or(usage.output_tokens),
+                );
+                if let Some(details) = usage.prompt_tokens_details.or(usage.input_tokens_details) {
+                    update(&mut self.cache_read_input_tokens, details.cached_tokens);
+                    let writes = details.cache_write_tokens_details;
+                    if details.cache_write_tokens.is_some() || writes.is_some() {
+                        self.openai_cache_writes = writes;
+                        self.cache_creation_input_tokens =
+                            details.cache_write_tokens.or_else(|| {
+                                let writes = writes?;
+                                writes.ttl_30m_tokens?.checked_add(writes.ttl_12h_tokens?)
+                            });
+                    }
+                    self.nonstandard_pricing |= details.audio_tokens.unwrap_or_default() > 0;
+                }
+                self.nonstandard_pricing |= usage
+                    .completion_tokens_details
+                    .or(usage.output_tokens_details)
+                    .and_then(|details| details.audio_tokens)
+                    .unwrap_or_default()
+                    > 0;
+            }
+        }
+    }
+}
+
+fn update(field: &mut Option<u64>, value: Option<u64>) {
+    *field = value.or(*field);
+}
+
+fn is_nonstandard_tier(tier: Option<&str>) -> bool {
+    tier.is_some_and(|tier| !matches!(tier, "standard" | "default" | "auto"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_cumulative_anthropic_usage_across_chunks() {
+        let mut observer = UsageObserver::new(Protocol::Anthropic, true);
+        let response = b"\xef\xbb\xbfevent: message_start\r\ndata: {\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":30,\"cache_creation\":{\"ephemeral_5m_input_tokens\":10,\"ephemeral_1h_input_tokens\":20}}}}\r\n\r\nevent: message_delta\ndata: {\"usage\":{\"output_tokens\":13}}\n\nevent: message_delta\ndata: {\"usage\":{\"output_tokens\":37}}\n\n";
+        for chunk in response.chunks(3) {
+            observer.push(chunk);
+        }
+        let result = observer.finish().unwrap();
+        assert_eq!(result.input_tokens, Some(12));
+        assert_eq!(result.output_tokens, Some(37));
+        assert_eq!(result.cache_read_input_tokens, Some(80));
+        assert_eq!(result.cache_creation_input_tokens, Some(30));
+        assert_eq!(result.cache_write_5m, Some(10));
+        assert_eq!(result.cache_write_1h, Some(20));
+        assert_eq!(result.model.as_deref(), Some("claude-sonnet-4-6"));
+    }
+
+    #[test]
+    fn reads_chat_usage_and_responses_usage() {
+        let mut chat = UsageObserver::new(Protocol::OpenAi, false);
+        chat.push(br#"{"usage":{"prompt_tokens":2000,"completion_tokens":45,"prompt_tokens_details":{"cached_tokens":1500}}}"#);
+        let mut responses = UsageObserver::new(Protocol::OpenAi, true);
+        responses.push(b"event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":2000,\"output_tokens\":45,\"input_tokens_details\":{\"cached_tokens\":1500}}}}\n\n");
+        let expected = Usage {
+            input_tokens: Some(2000),
+            output_tokens: Some(45),
+            cache_read_input_tokens: Some(1500),
+            ..Usage::default()
+        };
+        assert_eq!(chat.finish(), Some(expected.clone()));
+        assert_eq!(responses.finish(), Some(expected));
+    }
+
+    #[test]
+    fn skips_an_overlarge_event_and_recovers_at_next_event() {
+        let mut observer = UsageObserver::new(Protocol::OpenAi, true);
+        observer.push(b"data:");
+        observer.push(&vec![b' '; MAX_OBSERVED_PAYLOAD]);
+        observer.push(b"\r\n\r\ndata: {\"usage\": {\"prompt_tokens\":1,\n");
+        observer.push(b"data: \"completion_tokens\":2}}\n\n");
+        assert_eq!(observer.finish().unwrap().output_tokens, Some(2));
+    }
+}

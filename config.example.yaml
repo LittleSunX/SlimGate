@@ -1,0 +1,57 @@
+server:
+  listen: "127.0.0.1:8787"
+  first_byte_timeout: "15s"
+
+compression:
+  enabled: true
+  min_chars: 2000
+  save_overflow_blobs: true
+  rules:
+    - strip_ansi
+    - collapse_test_pass
+    - filter_lockfile_diff
+    - collapse_repeated_lines
+    - filter_directory_tree
+    - truncate_json_array
+    - head_tail_truncate
+
+storage:
+  blob_max_bytes: 1073741824
+  blob_retention_days: 30
+  cache_max_bytes: 134217728
+  cache_retention_days: 7
+  telemetry_retention_days: 30
+  telemetry_max_rows: 100000
+
+providers:
+  - name: anthropic-main
+    protocol: anthropic
+    base_url: "https://api.anthropic.com"
+    api_key: "${ANTHROPIC_API_KEY}"
+    weight: 10
+    tier: 1
+
+  # 启用备用渠道时，同时将其名称加入下方对应路由的 providers 列表。
+  # - name: openrouter-backup
+  #   protocol: anthropic
+  #   base_url: "https://openrouter.ai/api"
+  #   api_key: "${OPENROUTER_API_KEY}"
+  #   weight: 5
+  #   tier: 2
+  #   model_map:
+  #     "claude-sonnet-4-6": "anthropic/claude-sonnet-4.6"
+
+  # - name: openai-main
+  #   protocol: openai
+  #   base_url: "https://api.openai.com"
+  #   append_v1: true
+  #   api_key: "${OPENAI_API_KEY}"
+
+routes:
+  - match_model: "claude-*"
+    strategy: swrr_with_fallback
+    providers: [anthropic-main]
+
+  # - match_model: "*"
+  #   strategy: swrr_with_fallback
+  #   providers: [openai-main]

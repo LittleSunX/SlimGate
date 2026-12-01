@@ -1,0 +1,22 @@
+/target/
+/.toolchain/
+/config.yaml
+/docs/
+
+# Build output
+/dist/
+/coverage/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
