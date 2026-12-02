@@ -8,7 +8,7 @@ pub(crate) enum Endpoint {
     AnthropicCountTokens,
     OpenAiChatCompletions,
     OpenAiResponses,
-    OpenAiModels,
+    Models,
 }
 
 impl Endpoint {
@@ -17,7 +17,7 @@ impl Endpoint {
         Self::AnthropicCountTokens,
         Self::OpenAiChatCompletions,
         Self::OpenAiResponses,
-        Self::OpenAiModels,
+        Self::Models,
     ];
 
     pub(crate) fn path(self) -> &'static str {
@@ -26,25 +26,24 @@ impl Endpoint {
             Self::AnthropicCountTokens => "/v1/messages/count_tokens",
             Self::OpenAiChatCompletions => "/v1/chat/completions",
             Self::OpenAiResponses => "/v1/responses",
-            Self::OpenAiModels => "/v1/models",
+            Self::Models => "/v1/models",
         }
     }
 
-    pub(crate) fn protocol(self) -> Protocol {
+    pub(crate) fn protocol(self) -> Option<Protocol> {
         match self {
-            Self::AnthropicMessages | Self::AnthropicCountTokens => Protocol::Anthropic,
-            Self::OpenAiChatCompletions | Self::OpenAiResponses | Self::OpenAiModels => {
-                Protocol::OpenAi
-            }
+            Self::AnthropicMessages | Self::AnthropicCountTokens => Some(Protocol::Anthropic),
+            Self::OpenAiChatCompletions | Self::OpenAiResponses => Some(Protocol::OpenAi),
+            Self::Models => None,
         }
     }
 
     pub(crate) fn is_model_listing(self) -> bool {
-        matches!(self, Self::OpenAiModels)
+        matches!(self, Self::Models)
     }
 
     pub(crate) fn records_usage(self) -> bool {
-        !matches!(self, Self::OpenAiModels | Self::AnthropicCountTokens)
+        !matches!(self, Self::Models | Self::AnthropicCountTokens)
     }
 }
 

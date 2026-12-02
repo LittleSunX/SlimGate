@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use serde::Deserialize;
 
+use super::RequestOutcome;
 use crate::config::Protocol;
 
 const MAX_OBSERVED_PAYLOAD: usize = 1024 * 1024;
@@ -23,6 +24,7 @@ pub struct UsageObserver {
     protocol: Protocol,
     body: Observation,
     usage: Usage,
+    terminal: Option<RequestOutcome>,
 }
 
 enum Observation {
@@ -40,13 +42,25 @@ impl UsageObserver {
                 Observation::Json(Some(Vec::new()))
             },
             usage: Usage::default(),
+            terminal: None,
         }
     }
 
     pub fn push(&mut self, chunk: &[u8]) {
         match &mut self.body {
             Observation::Sse(frames) => {
-                frames.push(chunk, |event| self.usage.observe(self.protocol, event));
+                frames.push(chunk, |event_kind, data| {
+                    let kind = if data.trim_ascii() == b"[DONE]" {
+                        Some(RequestOutcome::Completed)
+                    } else {
+                        self.usage.observe(self.protocol, data)
+                    };
+                    for outcome in [event_kind, kind].into_iter().flatten() {
+                        if self.terminal != Some(RequestOutcome::Failed) {
+                            self.terminal = Some(outcome);
+                        }
+                    }
+                });
             }
             Observation::Json(data) => {
                 if let Some(buffer) = data {
@@ -57,6 +71,15 @@ impl UsageObserver {
                     }
                 }
             }
+        }
+    }
+
+    pub(crate) fn outcome(&self, at_eof: bool) -> RequestOutcome {
+        match (&self.body, self.terminal, at_eof) {
+            (_, Some(result), _) => result,
+            (Observation::Sse(_), None, true) => RequestOutcome::Failed,
+            (Observation::Json(_), None, true) => RequestOutcome::Completed,
+            _ => RequestOutcome::Cancelled,
         }
     }
 
@@ -80,10 +103,19 @@ struct SseFrames {
     read_first_line: bool,
     skipped_line: bool,
     skipped_event: bool,
+    event_kind: Option<RequestOutcome>,
+}
+
+fn event_outcome(kind: &[u8]) -> Option<RequestOutcome> {
+    match kind {
+        b"error" | b"response.failed" | b"response.incomplete" => Some(RequestOutcome::Failed),
+        b"message_stop" | b"response.completed" => Some(RequestOutcome::Completed),
+        _ => None,
+    }
 }
 
 impl SseFrames {
-    fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(&[u8])) {
+    fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(Option<RequestOutcome>, &[u8])) {
         for segment in bytes.split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
             let Some((&last, content)) = segment.split_last() else {
                 continue;
@@ -108,18 +140,24 @@ impl SseFrames {
         }
     }
 
-    fn finish_line(&mut self, emit: &mut impl FnMut(&[u8])) {
+    fn finish_line(&mut self, emit: &mut impl FnMut(Option<RequestOutcome>, &[u8])) {
         let mut line = self.line.as_slice();
         if !self.read_first_line {
             self.read_first_line = true;
             line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
         }
         if line.is_empty() && !self.skipped_line {
-            if !self.skipped_event && !self.data.is_empty() {
-                emit(&self.data);
+            if self.event_kind.is_some() || (!self.skipped_event && !self.data.is_empty()) {
+                emit(
+                    self.event_kind,
+                    if self.skipped_event { &[] } else { &self.data },
+                );
             }
+            self.event_kind = None;
             self.data.clear();
             self.skipped_event = false;
+        } else if let Some(kind) = line.strip_prefix(b"event:") {
+            self.event_kind = event_outcome(kind.trim_ascii());
         } else if !self.skipped_event
             && let Some(value) = line.strip_prefix(b"data:")
         {
@@ -138,6 +176,9 @@ impl SseFrames {
 
 #[derive(Deserialize)]
 struct Frame<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    error: Option<serde::de::IgnoredAny>,
     #[serde(borrow)]
     model: Option<Cow<'a, str>>,
     #[serde(borrow)]
@@ -168,6 +209,7 @@ struct WireUsage<'a> {
     cache_creation_input_tokens: Option<u64>,
     cache_creation: Option<CacheCreation>,
     prompt_tokens: Option<u64>,
+    prompt_cache_hit_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     prompt_tokens_details: Option<InputDetails>,
     input_tokens_details: Option<InputDetails>,
@@ -207,9 +249,15 @@ struct OutputDetails {
 }
 
 impl Usage {
-    fn observe(&mut self, protocol: Protocol, payload: &[u8]) {
-        let Ok(event) = serde_json::from_slice::<Frame<'_>>(payload) else {
-            return;
+    fn observe(&mut self, protocol: Protocol, payload: &[u8]) -> Option<RequestOutcome> {
+        let event = serde_json::from_slice::<Frame<'_>>(payload).ok()?;
+        let outcome = if event.error.is_some() {
+            Some(RequestOutcome::Failed)
+        } else {
+            event
+                .kind
+                .as_deref()
+                .and_then(|name| event_outcome(name.as_bytes()))
         };
         let envelope = event.message.or(event.response).unwrap_or(Envelope {
             model: event.model,
@@ -222,7 +270,9 @@ impl Usage {
             self.model = Some(model.into_owned());
         }
         self.nonstandard_pricing |= is_nonstandard_tier(envelope.service_tier.as_deref());
-        let Some(usage) = envelope.usage else { return };
+        let Some(usage) = envelope.usage else {
+            return outcome;
+        };
         self.nonstandard_pricing |= is_nonstandard_tier(usage.service_tier.as_deref())
             || usage.speed.is_some_and(|speed| speed != "standard")
             || usage.inference_geo.is_some_and(|geo| geo != "global");
@@ -244,6 +294,10 @@ impl Usage {
                 }
             }
             Protocol::OpenAi => {
+                update(
+                    &mut self.cache_read_input_tokens,
+                    usage.prompt_cache_hit_tokens,
+                );
                 update(
                     &mut self.input_tokens,
                     usage.prompt_tokens.or(usage.input_tokens),
@@ -273,6 +327,7 @@ impl Usage {
                     > 0;
             }
         }
+        outcome
     }
 }
 
@@ -287,6 +342,29 @@ fn is_nonstandard_tier(tier: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracks_terminal_events_and_incomplete_streams_across_chunks() {
+        let mut stream = UsageObserver::new(Protocol::OpenAi, true);
+        stream.push(b"data: {}\n\n");
+        assert_eq!(stream.outcome(false), RequestOutcome::Cancelled);
+        assert_eq!(stream.outcome(true), RequestOutcome::Failed);
+        stream.push(b"data: {\"type\":\"response.com");
+        stream.push(b"pleted\"}\n\n");
+        assert_eq!(stream.outcome(false), RequestOutcome::Completed);
+        for error in [
+            b"event: error\r\ndata: {}\r\n\r\n".as_slice(),
+            b"data: {\"error\":{\"message\":\"overload\"}}\n\n",
+            b"data: {\"type\":\"response.incomplete\"}\n\n",
+        ] {
+            let mut stream = UsageObserver::new(Protocol::OpenAi, true);
+            for chunk in error.chunks(3) {
+                stream.push(chunk);
+            }
+            stream.push(b"data: [DONE]\n\n");
+            assert_eq!(stream.outcome(true), RequestOutcome::Failed);
+        }
+    }
 
     #[test]
     fn merges_cumulative_anthropic_usage_across_chunks() {

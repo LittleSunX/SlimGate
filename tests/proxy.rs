@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::Request;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::post;
 use futures_util::{StreamExt, stream};
@@ -27,8 +27,13 @@ const OPENAI_STREAM: &str =
 async fn models_and_large_requests_use_versioned_endpoints_and_explicit_client_auth()
 -> anyhow::Result<()> {
     let upstream = serve(Router::new()
-        .route("/v1beta/openai/models", axum::routing::get(|headers: HeaderMap| async move {
-            axum::Json(json!({"authorization": headers.get("authorization").and_then(|value| value.to_str().ok())}))
+        .route("/v1beta/openai/models", axum::routing::get(|uri: Uri, headers: HeaderMap| async move {
+            axum::Json(json!({
+                "authorization": headers.get("authorization").and_then(|value| value.to_str().ok()),
+                "api_key": headers.get("x-api-key").and_then(|value| value.to_str().ok()),
+                "content_type": headers.get("content-type").and_then(|value| value.to_str().ok()),
+                "query": uri.query(),
+            }))
         }))
         .route("/v1beta/openai/chat/completions", post(|bytes: Bytes| async move {
             let request: Value = serde_json::from_slice(&bytes).unwrap();
@@ -46,16 +51,21 @@ async fn models_and_large_requests_use_versioned_endpoints_and_explicit_client_a
     for (auth, expected) in [(true, Some("Bearer demo-key")), (false, None)] {
         config.providers[0].forward_client_auth = auth;
         runtime.reload(config.clone());
-        let body = client
-            .get(proxy.url("/v1/models"))
+        let request = client
+            .get(proxy.url("/v1/models?limit=2"))
             .bearer_auth("demo-key")
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+            .header("x-api-key", "gateway-key");
+        let content_type = (!auth).then_some("application/custom+json");
+        let request = match content_type {
+            Some(value) => request.header("content-type", value),
+            None => request,
+        };
+        let body = request.send().await?.error_for_status()?.bytes().await?;
         let value: Value = serde_json::from_slice(&body)?;
         assert_eq!(value["authorization"].as_str(), expected);
+        assert_eq!(value["api_key"].as_str(), auth.then_some("gateway-key"));
+        assert_eq!(value["content_type"].as_str(), content_type);
+        assert_eq!(value["query"], "limit=2");
     }
     let result = client
         .post(proxy.url("/v1/chat/completions"))
@@ -69,6 +79,101 @@ async fn models_and_large_requests_use_versioned_endpoints_and_explicit_client_a
         serde_json::from_slice::<Value>(&result)?,
         json!({"model":"mapped","length":128 * 1024})
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_discovery_selects_one_protocol_before_upstream_retries() -> anyhow::Result<()> {
+    let openai =
+        serve(Router::new().route("/v1/models", axum::routing::get(|| async { "openai" }))).await;
+    let primary = serve(Router::new().route(
+        "/v1/models",
+        axum::routing::get(|| async { StatusCode::BAD_GATEWAY }),
+    ))
+    .await;
+    let fallback = serve(Router::new().route(
+        "/v1/models",
+        axum::routing::get(|uri: Uri, headers: HeaderMap| async move {
+            axum::Json(json!({
+                "query": uri.query(),
+                "anthropic_version": headers.get("anthropic-version").and_then(|value| value.to_str().ok()),
+                "api_key": headers.get("x-api-key").and_then(|value| value.to_str().ok()),
+                "content_type": headers.get("content-type").and_then(|value| value.to_str().ok()),
+            }))
+        }),
+    ))
+    .await;
+    let mut config = Config::from_yaml(&format!(
+        r#"
+providers:
+  - {{ name: openai, protocol: openai, base_url: '{}' }}
+  - {{ name: primary, protocol: anthropic, base_url: '{}' }}
+  - {{ name: fallback, protocol: anthropic, base_url: '{}', tier: 2, forward_client_auth: true }}
+routes:
+  - {{ match_model: 'gpt-*', providers: [openai] }}
+  - {{ match_model: 'claude-*', providers: [primary, fallback] }}
+"#,
+        openai.url("/v1"),
+        primary.url(""),
+        fallback.url("/v1")
+    ))?;
+    let directory = tempfile::tempdir()?;
+    let runtime = proxy::Runtime::new(config.clone(), directory.path().to_owned(), None, None)?;
+    let proxy = serve(runtime.app()).await;
+    let client = client();
+    let list_url = proxy.url("/v1/models?limit=3&after_id=claude-test");
+
+    let default = client.get(&list_url).send().await?.error_for_status()?;
+    assert_eq!(default.text().await?, "openai");
+    let openai_hint = client
+        .get(&list_url)
+        .header("openai-organization", "organization")
+        .header("x-api-key", "gateway-key")
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(openai_hint.text().await?, "openai");
+
+    for (hint, value, version, key) in [
+        ("anthropic-version", "2023-06-01", Some("2023-06-01"), None),
+        ("x-api-key", "client-key", None, Some("client-key")),
+    ] {
+        let body = client
+            .get(&list_url)
+            .header(hint, value)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        let body: Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["query"], "limit=3&after_id=claude-test");
+        assert_eq!(body["anthropic_version"].as_str(), version);
+        assert_eq!(body["api_key"].as_str(), key);
+        assert!(body["content_type"].is_null());
+    }
+
+    let mut anthropic_only = config.clone();
+    anthropic_only
+        .providers
+        .retain(|provider| provider.name != "openai");
+    anthropic_only.routes.remove(0);
+    runtime.reload(anthropic_only);
+    let response = client.get(&list_url).send().await?.error_for_status()?;
+    let body: Value = serde_json::from_slice(&response.bytes().await?)?;
+    assert_eq!(body["query"], "limit=3&after_id=claude-test");
+
+    config
+        .providers
+        .retain(|provider| provider.name != "fallback");
+    config.routes.clear();
+    runtime.reload(config);
+    let failure = client
+        .get(&list_url)
+        .header("anthropic-version", "2023-06-01")
+        .send()
+        .await?;
+    assert_eq!(failure.status(), StatusCode::BAD_GATEWAY);
     Ok(())
 }
 
@@ -127,6 +232,92 @@ fn client() -> reqwest::Client {
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap()
+}
+
+#[tokio::test]
+async fn rejects_excess_large_uploads_before_reading_their_body() -> anyhow::Result<()> {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpStream,
+        sync::Semaphore,
+        time::timeout,
+    };
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let upstream = serve(Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |body: Bytes| {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    if body.len() > 64 * 1024 {
+                        entered.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                    }
+                    "{}"
+                }
+            }
+        }),
+    ))
+    .await;
+    let config = Config::from_yaml(&format!(
+        "providers: [{{name: test, protocol: openai, base_url: '{}'}}]",
+        upstream.url("")
+    ))?;
+    let proxy = serve(proxy::app(config)?).await;
+    let client = client();
+    let url = proxy.url("/v1/chat/completions");
+    let mut uploads = Vec::new();
+    for _ in 0..4 {
+        let req = client
+            .post(&url)
+            .body(json!({"model":"test","padding":"x".repeat(70_000)}).to_string());
+        uploads.push(tokio::spawn(
+            async move { req.send().await?.error_for_status() },
+        ));
+    }
+    timeout(Duration::from_secs(4), entered.acquire_many(4))
+        .await??
+        .forget();
+    for framing in ["Content-Length: 1048576", "Transfer-Encoding: chunked"] {
+        let mut socket = TcpStream::connect(proxy.address).await?;
+        socket
+            .write_all(
+                format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n{framing}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut status = String::new();
+        timeout(
+            Duration::from_secs(2),
+            BufReader::new(socket).read_line(&mut status),
+        )
+        .await??;
+        assert!(status.starts_with("HTTP/1.1 503"), "{status}");
+    }
+    client
+        .post(&url)
+        .body(r#"{"model":"test"}"#)
+        .send()
+        .await?
+        .error_for_status()?;
+    release.add_permits(4);
+    for upload in uploads {
+        upload.await??;
+    }
+    release.add_permits(1);
+    client
+        .post(url)
+        .body(json!({"model":"test","p":"x".repeat(70_000)}).to_string())
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
 }
 
 fn sse(body: impl Into<Body>) -> Response {

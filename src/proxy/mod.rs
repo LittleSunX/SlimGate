@@ -8,8 +8,8 @@ use std::{
 use arc_swap::ArcSwap;
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
-    extract::{DefaultBodyLimit, OriginalUri, State},
+    body::{Body, Bytes, HttpBody},
+    extract::{DefaultBodyLimit, FromRequest, OriginalUri, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -23,7 +23,7 @@ use crate::{
     config::{Config, Protocol, Provider},
     protocol::{Endpoint, FirstEvent, RequestBody, SseProbe},
     router::{Outcome, Router as ProviderRouter},
-    telemetry::{ProviderHealth, RequestMetrics, Telemetry, UsageObserver},
+    telemetry::{ProviderHealth, RequestMetrics, RequestOutcome, Telemetry, UsageObserver},
 };
 
 const REQUEST_BODY_LIMIT: usize = 64 * 1024 * 1024;
@@ -35,6 +35,7 @@ pub struct Runtime {
     current: ArcSwap<Snapshot>,
     compressor: Arc<Compressor>,
     json_workers: Arc<Semaphore>,
+    large_requests: Semaphore,
     telemetry: Option<Telemetry>,
     default_session: Option<String>,
 }
@@ -61,6 +62,7 @@ impl Runtime {
             current: ArcSwap::from_pointee(Snapshot { config, router }),
             compressor: Arc::new(Compressor::new(data_dir)),
             json_workers: Arc::new(Semaphore::new(4)),
+            large_requests: Semaphore::new(4),
             telemetry,
             default_session,
         }))
@@ -81,8 +83,7 @@ impl Runtime {
     pub fn app(self: &Arc<Self>) -> Router {
         let mut app = Router::new();
         for endpoint in Endpoint::ALL {
-            let handler =
-                move |state, uri, headers, bytes| forward(state, uri, headers, bytes, endpoint);
+            let handler = move |state, uri, request| forward(state, uri, request, endpoint);
             let route = if endpoint.is_model_listing() {
                 get(handler)
             } else {
@@ -245,15 +246,46 @@ impl GatewayBody {
 async fn forward(
     State(runtime): State<Arc<Runtime>>,
     OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    bytes: Bytes,
+    request: Request,
     endpoint: Endpoint,
 ) -> Response {
-    let protocol = endpoint.protocol();
     let snapshot = runtime.current.load_full();
+    let protocol = endpoint
+        .protocol()
+        .unwrap_or_else(|| model_listing_protocol(request.headers(), &snapshot.router));
+    let size = request.body().size_hint();
+    if size.lower() > REQUEST_BODY_LIMIT as u64 {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    // Hold the slot through upstream selection and retries: each may need the parsed body.
+    let _slot =
+        if !endpoint.is_model_listing() && size.upper().is_none_or(|n| n >= LARGE_JSON as u64) {
+            match runtime.large_requests.try_acquire() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    let mut busy = protocol_error(
+                        protocol,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "overloaded_error",
+                        "Too many large requests in progress",
+                    );
+                    busy.headers_mut()
+                        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                    return busy;
+                }
+            }
+        } else {
+            None
+        };
+    let (mut parts, body) = request.into_parts();
+    let headers = std::mem::take(&mut parts.headers);
     let mut body = if endpoint.is_model_listing() {
         None
     } else {
+        let bytes = match Bytes::from_request(Request::from_parts(parts, body), &runtime).await {
+            Ok(bytes) => bytes,
+            Err(error) => return error.into_response(),
+        };
         match GatewayBody::prepare(&runtime, snapshot.clone(), bytes, protocol).await {
             Ok(body) => Some(body),
             Err(error) => return error.response(protocol),
@@ -275,7 +307,7 @@ async fn forward(
     let mut last_failure: Option<(Failure, Option<RequestMetrics>)> = None;
     while let Some(attempt) = match &body {
         Some(body) => snapshot.router.select(protocol, &body.model, &attempted),
-        None => snapshot.router.select_listing(&attempted),
+        None => snapshot.router.select_listing_for(protocol, &attempted),
     } {
         if let Some((_, Some(metrics))) = last_failure.take()
             && let Some(telemetry) = telemetry
@@ -302,19 +334,20 @@ async fn forward(
         let mut request = runtime
             .client
             .request(method, upstream_url(provider, endpoint, &uri))
-            .headers(upstream_headers(&headers, provider));
+            .headers(upstream_headers(&headers, provider, body.is_some()));
         if let Some(body) = &mut body {
             match body.for_model(&runtime, &upstream_model).await {
                 Ok(bytes) => request = request.body(bytes),
                 Err(error) => return error.response(protocol),
             }
         }
-        let mut metrics = telemetry.map(|_| RequestMetrics {
+        let metrics = telemetry.map(|_| RequestMetrics {
             provider: name.clone(),
             protocol,
             model: upstream_model,
             status: None,
-            failed: true,
+            outcome: RequestOutcome::Cancelled,
+            pricing: provider.pricing.clone(),
             latency: Duration::ZERO,
             compression: None,
             usage: None,
@@ -328,32 +361,43 @@ async fn forward(
                     }),
         });
         let started = Instant::now();
+        let mut pending = telemetry
+            .zip(metrics)
+            .map(|(telemetry, metrics)| ResponseObservation {
+                telemetry: telemetry.clone(),
+                metrics: Some(metrics),
+                observer: None,
+                at_eof: false,
+                remaining: None,
+                started,
+            });
         let result = timeout(
             snapshot.config.server.first_byte_timeout,
             prepare(request, protocol),
         )
         .await;
+        let mut metrics = pending.as_mut().and_then(|watch| watch.metrics.take());
         if let Some(metrics) = &mut metrics {
             metrics.latency = started.elapsed();
+            metrics.outcome = RequestOutcome::Failed;
         }
         let (outcome, failure) = match result {
             Ok(Ok(prepared)) => {
                 let status = prepared.response.status();
                 let health = attempt.finish(Outcome::Success);
-                let observation = telemetry.zip(metrics).map(|(telemetry, mut metrics)| {
+                if let Some((watch, mut metrics)) = pending.as_mut().zip(metrics) {
                     metrics.status = Some(status.as_u16());
-                    metrics.failed = !status.is_success() || prepared.event_error;
                     metrics.provider_health = Some(health.into());
                     metrics.compression = compression;
-                    let observer =
-                        (!metrics.failed).then(|| UsageObserver::new(protocol, prepared.is_sse()));
-                    ResponseObservation {
-                        telemetry: telemetry.clone(),
-                        metrics: Some(metrics),
-                        observer,
+                    if status.is_success() && !prepared.event_error {
+                        watch.observer = Some(UsageObserver::new(protocol, prepared.is_sse()));
+                        watch.remaining = prepared.response.content_length();
+                        watch.at_eof =
+                            matches!(status, StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT);
                     }
-                });
-                return prepared.into_response(observation);
+                    watch.metrics = Some(metrics);
+                }
+                return prepared.into_response(pending);
             }
             Ok(Err(Failure::Status(response))) => {
                 let status = response.status();
@@ -433,6 +477,19 @@ async fn forward(
     }
 }
 
+fn model_listing_protocol(headers: &HeaderMap, router: &ProviderRouter) -> Protocol {
+    if headers.contains_key("anthropic-version") {
+        Protocol::Anthropic
+    } else if headers.contains_key("openai-organization") || headers.contains_key("openai-project")
+    {
+        Protocol::OpenAi
+    } else if headers.contains_key("x-api-key") && router.supports_listing(Protocol::Anthropic) {
+        Protocol::Anthropic
+    } else {
+        router.default_listing_protocol()
+    }
+}
+
 fn invalid_serialization(protocol: Protocol) -> Response {
     protocol_error(
         protocol,
@@ -446,6 +503,9 @@ struct ResponseObservation {
     telemetry: Telemetry,
     metrics: Option<RequestMetrics>,
     observer: Option<UsageObserver>,
+    at_eof: bool,
+    remaining: Option<u64>,
+    started: Instant,
 }
 
 impl ResponseObservation {
@@ -455,10 +515,18 @@ impl ResponseObservation {
                 if let Some(observer) = &mut self.observer {
                     observer.push(bytes);
                 }
+                if let Some(remaining) = &mut self.remaining {
+                    *remaining = remaining.saturating_sub(bytes.len() as u64);
+                }
             }
             Err(_) => {
                 if let Some(metrics) = &mut self.metrics {
-                    metrics.failed = true;
+                    metrics.outcome = RequestOutcome::Failed;
+                }
+                if let Some(observer) = self.observer.take()
+                    && let Some(metrics) = &mut self.metrics
+                {
+                    metrics.usage = observer.finish();
                 }
             }
         }
@@ -468,7 +536,12 @@ impl ResponseObservation {
 impl Drop for ResponseObservation {
     fn drop(&mut self) {
         if let Some(mut metrics) = self.metrics.take() {
-            metrics.usage = self.observer.take().and_then(UsageObserver::finish);
+            if let Some(observer) = self.observer.take() {
+                metrics.outcome = observer.outcome(self.at_eof || self.remaining == Some(0));
+                metrics.usage = observer.finish();
+            } else if metrics.outcome == RequestOutcome::Cancelled {
+                metrics.latency = self.started.elapsed();
+            }
             self.telemetry.record(metrics);
         }
     }
@@ -511,17 +584,25 @@ impl Prepared {
             })
     }
 
-    fn into_response(self, mut observation: Option<ResponseObservation>) -> Response {
+    fn into_response(self, observation: Option<ResponseObservation>) -> Response {
         let status = self.response.status();
         let mut headers = self.response.headers().clone();
         remove_hop_headers(&mut headers);
         let prefix = stream::iter(self.chunks.into_iter().map(Ok::<_, reqwest::Error>));
-        let chunks = prefix.chain(self.response.bytes_stream()).map(move |item| {
-            if let Some(observation) = &mut observation {
-                observation.observe(&item);
-            }
-            item
-        });
+        let upstream = prefix.chain(self.response.bytes_stream());
+        let chunks = stream::unfold(
+            (upstream, observation),
+            |(mut upstream, mut observation)| async move {
+                let item = upstream.next().await;
+                if let Some(watch) = &mut observation {
+                    match &item {
+                        Some(chunk) => watch.observe(chunk),
+                        None => watch.at_eof = true,
+                    }
+                }
+                item.map(|chunk| (chunk, (upstream, observation)))
+            },
+        );
         let mut response = Response::new(Body::from_stream(chunks));
         *response.status_mut() = status;
         *response.headers_mut() = headers;
@@ -610,7 +691,7 @@ fn is_version_segment(segment: &str) -> bool {
             }))
 }
 
-fn upstream_headers(incoming: &HeaderMap, provider: &Provider) -> HeaderMap {
+fn upstream_headers(incoming: &HeaderMap, provider: &Provider, has_json_body: bool) -> HeaderMap {
     let mut headers = incoming.clone();
     remove_hop_headers(&mut headers);
     headers.remove(header::HOST);
@@ -621,7 +702,7 @@ fn upstream_headers(incoming: &HeaderMap, provider: &Provider) -> HeaderMap {
         header::ACCEPT_ENCODING,
         HeaderValue::from_static("identity"),
     );
-    if !headers.contains_key(header::CONTENT_TYPE) {
+    if has_json_body && !headers.contains_key(header::CONTENT_TYPE) {
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),

@@ -274,6 +274,29 @@ fn handles_windows_file_rows_nbsp_git_binary_and_wrapped_lists() {
 }
 
 #[test]
+fn preserves_indented_diagnostics_after_the_final_windows_tree_branch() {
+    let directory = tempdir().unwrap();
+    let compressor = Compressor::new(directory.path());
+    let config = settings(&["filter_directory_tree"], 70, false);
+    let diagnostics = "    {\"error\":\"important diagnostics\"}\r\n    at src/main.rs:28\r\n";
+
+    for separator in ["\r\n", "            \r\n"] {
+        let input = format!(
+            "C:\\demo\r\n\\---node_modules\r\n{}    |   \r\n    \\---child\r\n            private.log\r\n{separator}{diagnostics}",
+            "    |   dependency-private.js\r\n".repeat(8),
+        );
+        let mut body = chat_request(&input);
+        let stats = compressor.compress(&mut body, Protocol::OpenAi, &config);
+
+        assert_eq!(stats.changed_blocks, 1);
+        let output = body["messages"][1]["content"].as_str().unwrap();
+        assert!(!output.contains("dependency-private.js"));
+        assert!(!output.contains("private.log"));
+        assert!(output.ends_with(&format!("{separator}{diagnostics}")));
+    }
+}
+
+#[test]
 fn compresses_both_shell_result_types_and_preserves_outcomes_and_json() {
     let directory = tempdir().unwrap();
     let compressor = Compressor::new(directory.path());
@@ -298,6 +321,68 @@ fn compresses_both_shell_result_types_and_preserves_outcomes_and_json() {
             .contains("omitted")
     );
     assert_eq!(body["input"][1]["output"][0]["outcome"]["exit_code"], 2);
+}
+
+#[test]
+fn applies_array_rules_to_opaque_serialized_shell_output() {
+    let directory = tempdir().unwrap();
+    let compressor = Compressor::new(directory.path());
+    let entries = (0..20)
+        .map(|id| json!({"id": id, "name": format!("generated-file-{id}.rs")}))
+        .collect::<Vec<_>>();
+    let paths = (0..20)
+        .map(|id| format!("generated-file-{id}.rs"))
+        .collect::<Vec<_>>();
+    let mut body = json!({"input": [
+        {"type":"local_shell_call_output", "id":"objects", "output": json!(entries).to_string()},
+        {"type":"shell_call_output", "call_id":"wrapped", "output": json!({"files": paths, "exit_code": 3}).to_string()},
+        {"type":"local_shell_call_output", "id":"strings", "output": json!(paths).to_string()},
+    ]});
+    let stats = compressor.compress(
+        &mut body,
+        Protocol::OpenAi,
+        &settings(&["truncate_json_array"], 100, false),
+    );
+
+    assert_eq!(stats.changed_blocks, 3);
+    let decoded = |index: usize| -> Value {
+        serde_json::from_str(body["input"][index]["output"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(decoded(0).as_array().unwrap().len(), 7);
+    assert_eq!(decoded(0)[6]["id"], 19);
+    assert_eq!(decoded(1)["files"].as_array().unwrap().len(), 7);
+    assert_eq!(decoded(1)["exit_code"], 3);
+    assert_eq!(decoded(2).as_array().unwrap().len(), 7);
+}
+
+#[test]
+fn snapshots_opaque_serialized_shell_output_before_truncating() {
+    let directory = tempdir().unwrap();
+    let compressor = Compressor::new(directory.path());
+    let original = json!({"log": "unstructured command diagnostic\n".repeat(50)}).to_string();
+    let mut body = json!({"input": [
+        {"type":"local_shell_call_output", "id":"opaque", "output": original},
+    ]});
+    let stats = compressor.compress(
+        &mut body,
+        Protocol::OpenAi,
+        &settings(&["head_tail_truncate"], 180, true),
+    );
+
+    assert_eq!(stats.changed_blocks, 1);
+    assert!(
+        body["input"][0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("omitted")
+    );
+    let snapshot = std::fs::read_dir(directory.path().join("blobs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(std::fs::read_to_string(snapshot).unwrap(), original);
 }
 
 #[test]

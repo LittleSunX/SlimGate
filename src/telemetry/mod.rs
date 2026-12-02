@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, TransactionBehavior, params};
 use tokio::sync::mpsc;
 
-use crate::config::{Config, Protocol, Storage};
+use crate::config::{Config, ModelPrice, Protocol, Storage};
 pub use usage::{Usage, UsageObserver};
 
 const QUEUE_CAPACITY: usize = 1_024;
@@ -33,6 +33,7 @@ const SCHEMA: &str = "
         session_id TEXT,
         status INTEGER,
         failed INTEGER NOT NULL,
+        cancelled INTEGER NOT NULL DEFAULT 0,
         latency_ms INTEGER NOT NULL,
         bytes_before INTEGER,
         bytes_after INTEGER,
@@ -63,18 +64,34 @@ pub fn default_db_path() -> Result<PathBuf> {
     Ok(Config::default_dir()?.join("telemetry.sqlite3"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+pub(crate) fn has_cancelled_column(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name='cancelled')",
+        [],
+        |r| r.get(0),
+    )
+}
+
 pub struct RequestMetrics {
     pub provider: String,
     pub protocol: Protocol,
     pub model: String,
     pub session_id: Option<String>,
     pub status: Option<u16>,
-    pub failed: bool,
+    pub outcome: RequestOutcome,
     pub latency: Duration,
     pub compression: Option<(usize, usize)>,
     pub usage: Option<Usage>,
     pub provider_health: Option<String>,
     pub official_provider: bool,
+    pub pricing: Arc<std::collections::BTreeMap<String, ModelPrice>>,
 }
 
 #[derive(Clone)]
@@ -129,6 +146,13 @@ impl Telemetry {
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "journal_size_limit", 4 * 1024 * 1024)?;
         connection.execute_batch(SCHEMA)?;
+        let migration = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !has_cancelled_column(&migration)? {
+            migration.execute_batch(
+                "ALTER TABLE requests ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        migration.commit()?;
 
         let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
@@ -307,8 +331,8 @@ fn write_batch(
             recorded_at, provider, protocol, model, session_id, status, failed, latency_ms,
             bytes_before, bytes_after, estimated_tokens_saved, estimated_savings_usd,
             input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens,
-            cost_usd, provider_health
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+            cost_usd, provider_health, cancelled
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         )?;
         for entry in batch {
             let metrics = &entry.metrics;
@@ -337,7 +361,7 @@ fn write_batch(
                 model,
                 metrics.session_id,
                 metrics.status,
-                metrics.failed,
+                metrics.outcome == RequestOutcome::Failed,
                 as_i64(metrics.latency.as_millis()),
                 before,
                 after,
@@ -353,6 +377,7 @@ fn write_batch(
                     .map(as_i64),
                 cost,
                 metrics.provider_health,
+                metrics.outcome == RequestOutcome::Cancelled,
             ])?;
         }
     }
@@ -395,7 +420,8 @@ mod tests {
                 model: format!("gpt-{index}"),
                 session_id: None,
                 status: Some(200),
-                failed: false,
+                outcome: RequestOutcome::Completed,
+                pricing: Default::default(),
                 latency: Duration::ZERO,
                 compression: None,
                 usage: None,
@@ -448,7 +474,8 @@ mod tests {
                     model: "claude-sonnet-4-6".into(),
                     session_id: Some("local-session".into()),
                     status: Some(200),
-                    failed: false,
+                    outcome: RequestOutcome::Completed,
+                    pricing: Default::default(),
                     latency: Duration::from_millis(65),
                     compression: Some((80, 20)),
                     usage: observer.finish(),

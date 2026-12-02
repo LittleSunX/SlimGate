@@ -31,7 +31,7 @@ pub const RULE_NAMES: &[&str] = &[
 ];
 
 // Change the format version when an implementation change can affect output bytes.
-const CACHE_VERSION: &str = "slimgate-compression-v2";
+const CACHE_VERSION: &str = "slimgate-compression-v3";
 const MAX_CACHE_VALUE_BYTES: usize = 16 * 1024;
 
 type DigestKey = [u8; 32];
@@ -328,25 +328,35 @@ fn visit_shell_output(item: &mut Value, visit: &mut impl FnMut(&str, &mut Value)
     if let Some(text) = output.as_str() {
         if let Ok(mut encoded) = serde_json::from_str::<Value>(text) {
             let mut changed = false;
-            visit_shell_fields(&mut encoded, |value| {
+            let mut visited = false;
+            // Only named shell fields identify structured text in serialized arrays.
+            let visit_bare_strings = !encoded.is_array();
+            visit_shell_fields(&mut encoded, visit_bare_strings, |value| {
+                visited = true;
                 let before = value.as_str().map(str::len);
                 visit(&id, value);
                 changed |= value.as_str().map(str::len) != before;
             });
-            if changed && let Ok(encoded) = serde_json::to_string(&encoded) {
-                *output = Value::String(encoded);
+            if visited {
+                if changed && let Ok(encoded) = serde_json::to_string(&encoded) {
+                    *output = Value::String(encoded);
+                }
+                return;
             }
-        } else {
-            visit(&id, output);
         }
+        visit(&id, output);
     } else {
-        visit_shell_fields(output, |value| visit(&id, value));
+        visit_shell_fields(output, true, |value| visit(&id, value));
     }
 }
 
-fn visit_shell_fields(value: &mut Value, mut visit: impl FnMut(&mut Value)) {
+fn visit_shell_fields(
+    value: &mut Value,
+    visit_bare_strings: bool,
+    mut visit: impl FnMut(&mut Value),
+) {
     let mut fields = |item: &mut Value| {
-        if item.is_string() {
+        if visit_bare_strings && item.is_string() {
             visit(item);
         } else {
             for key in ["stdout", "stderr", "output"] {

@@ -100,7 +100,16 @@ pub enum Protocol {
     OpenAi,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// USD per million text tokens for this provider and model.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPrice {
+    pub input: f64,
+    pub cached_input: f64,
+    pub output: f64,
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Provider {
     pub name: String,
     pub protocol: Protocol,
@@ -111,6 +120,7 @@ pub struct Provider {
     pub weight: u32,
     pub tier: u32,
     pub model_map: BTreeMap<String, String>,
+    pub pricing: std::sync::Arc<BTreeMap<String, ModelPrice>>,
 }
 
 impl fmt::Debug for Provider {
@@ -331,6 +341,8 @@ struct RawProvider {
     tier: u32,
     #[serde(default)]
     model_map: BTreeMap<String, String>,
+    #[serde(default)]
+    pricing: BTreeMap<String, ModelPrice>,
 }
 
 fn default_weight_or_tier() -> u32 {
@@ -376,6 +388,18 @@ impl RawProvider {
             return Err(invalid("requires nonempty model_map keys and values"));
         }
 
+        for (model, price) in &self.pricing {
+            if model.is_empty()
+                || model.trim() != model
+                || [price.input, price.cached_input, price.output]
+                    .iter()
+                    .any(|v| !v.is_finite() || *v < 0.0)
+            {
+                return Err(invalid(
+                    "requires a model name and finite nonnegative pricing rates",
+                ));
+            }
+        }
         let api_key = self
             .api_key
             .as_deref()
@@ -400,6 +424,7 @@ impl RawProvider {
             weight: self.weight,
             tier: self.tier,
             model_map: self.model_map,
+            pricing: self.pricing.into(),
         })
     }
 }
@@ -511,6 +536,20 @@ fn expand_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_deepseek_sample_and_rejects_invalid_tariffs() {
+        let sample = include_str!("../../config.deepseek.yaml")
+            .replace("${DEEPSEEK_API_KEY}", "example-key");
+        let config = Config::from_yaml(&sample).unwrap();
+        assert_eq!(
+            config.providers[0].pricing["deepseek-flash"].cached_input,
+            0.006
+        );
+        for value in ["-1", ".nan", ".inf"] {
+            assert!(Config::from_yaml(&sample.replace("0.006", value)).is_err());
+        }
+    }
 
     #[test]
     fn reports_mixed_protocol_routes_and_validates_storage_budgets() {

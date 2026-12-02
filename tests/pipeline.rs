@@ -21,6 +21,83 @@ use slimgate::{config::Config, proxy::Runtime, telemetry::Telemetry};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time};
 
 const SESSION_ID: &str = "pipeline-session";
+
+#[tokio::test]
+async fn streaming_outcomes_and_custom_prices_reach_sqlite() -> anyhow::Result<()> {
+    use futures_util::{StreamExt, stream};
+    let upstream = Server::start(Router::new().route("/v1/chat/completions", post(|body: Bytes| async move {
+        let req: Value = serde_json::from_slice(&body).unwrap();
+        let initial = stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b"data: {}\n\n")) });
+        let tail = match req["model"].as_str().unwrap() {
+            "cancel" => stream::pending().boxed(),
+            "error" => stream::iter([Ok(Bytes::from_static(b"event: error\ndata: {}\n\n"))]).boxed(),
+            "partial" => stream::empty().boxed(),
+            _ => stream::iter([Ok(Bytes::from_static(b"data: {\"usage\":{\"prompt_tokens\":100,\"prompt_cache_hit_tokens\":80,\"completion_tokens\":10}}\n\ndata: [DONE]\n\n"))]).boxed(),
+        };
+        Response::builder().header(header::CONTENT_TYPE,"text/event-stream")
+            .body(Body::from_stream(initial.chain(tail))).unwrap()
+    }))).await?;
+    let config = Config::from_yaml(&format!(
+        "providers: [{{name: test, protocol: openai, base_url: 'http://{}', pricing: {{done: {{input: 1, cached_input: 0.1, output: 2}}}}}}]",
+        upstream.address
+    ))?;
+    let directory = tempfile::tempdir()?;
+    let db = directory.path().join("telemetry.sqlite3");
+    let (telemetry, writer) = Telemetry::start(&db)?;
+    let proxy = Server::start(
+        Runtime::new(
+            config,
+            directory.path().into(),
+            Some(telemetry.clone()),
+            None,
+        )?
+        .app(),
+    )
+    .await?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    for model in ["done", "error", "partial", "cancel"] {
+        let mut response = client
+            .post(format!("http://{}/v1/chat/completions", proxy.address))
+            .body(json!({"model":model,"stream":true}).to_string())
+            .send()
+            .await?
+            .error_for_status()?;
+        if model == "cancel" {
+            assert!(response.chunk().await?.is_some());
+        } else {
+            response.bytes().await?;
+        }
+    }
+    drop(client);
+    proxy.stop().await?;
+    telemetry.shutdown().await;
+    writer.join().unwrap();
+    let db = Connection::open(db)?;
+    let mut query =
+        db.prepare("SELECT model, failed, cancelled, cost_usd FROM requests ORDER BY model")?;
+    let rows = query
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, Option<f64>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0], ("cancel".into(), false, true, None));
+    assert_eq!(
+        rows[1],
+        ("done".into(), false, false, Some(48.0 / 1_000_000.0))
+    );
+    assert_eq!(rows[2], ("error".into(), true, false, None));
+    assert_eq!(rows[3], ("partial".into(), true, false, None));
+    Ok(())
+}
 const DELTA: &str = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n";
 const COMPLETE: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":2000,\"input_tokens_details\":{\"cached_tokens\":1500},\"output_tokens\":45}}}\n\n";
 

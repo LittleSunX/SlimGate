@@ -171,11 +171,30 @@ impl Drop for Daemon {
             libc::kill(self.0 as libc::pid_t, libc::SIGTERM);
         }
         #[cfg(windows)]
-        let _ = std::process::Command::new("taskkill.exe")
-            .args(["/PID", &self.0.to_string(), "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        {
+            let Ok(mut taskkill) = std::process::Command::new("taskkill.exe")
+                .args(["/PID", &self.0.to_string(), "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match taskkill.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => {
+                        let _ = taskkill.kill();
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 

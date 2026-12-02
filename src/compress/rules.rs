@@ -266,13 +266,14 @@ fn filter_directory_tree(input: &str) -> Option<String> {
     for line in input.split_inclusive('\n') {
         let entry = tree_entry(line);
         if let Some((depth, windows)) = excluded_depth {
+            let rail = line.trim();
+            let is_rail = !rail.is_empty()
+                && rail
+                    .chars()
+                    .all(|character| character.is_whitespace() || matches!(character, '│' | '|'));
             if entry.is_some_and(|(current, _, kind)| {
                 current > depth && (windows || kind != TreeKind::File)
-            }) || line
-                .trim_matches(|character: char| {
-                    character.is_whitespace() || matches!(character, '│' | '|')
-                })
-                .is_empty()
+            }) || is_rail
             {
                 dropped += 1;
                 continue;

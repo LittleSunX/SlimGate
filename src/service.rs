@@ -323,6 +323,13 @@ impl WatchedFile {
 }
 
 fn watched_files(path: &Path) -> io::Result<Vec<WatchedFile>> {
+    watched_files_with(path, |path| fs::canonicalize(path))
+}
+
+fn watched_files_with(
+    path: &Path,
+    canonicalize: impl Fn(&Path) -> io::Result<PathBuf>,
+) -> io::Result<Vec<WatchedFile>> {
     let file = |path: &Path| -> io::Result<WatchedFile> {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(io::Error::new(
@@ -331,12 +338,12 @@ fn watched_files(path: &Path) -> io::Result<Vec<WatchedFile>> {
             ));
         };
         Ok(WatchedFile {
-            directory: fs::canonicalize(parent)?,
+            directory: canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()),
             name: name.to_owned(),
         })
     };
     let mut targets = vec![file(path)?];
-    if let Ok(resolved) = fs::canonicalize(path)
+    if let Ok(resolved) = canonicalize(path)
         && !targets[0].matches(&resolved)
     {
         targets.push(file(&resolved)?);
@@ -631,5 +638,24 @@ async fn shutdown(language: Language) {
         tracing::debug!(%error, "{}", language.text("Ctrl+C listener unavailable", "无法监听 Ctrl+C"));
         // Detached Windows processes have no console control events.
         std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watches_absolute_config_path_when_canonicalization_is_denied() -> io::Result<()> {
+        let path = std::path::absolute("config/config.yaml")?;
+        let targets = watched_files_with(&path, |_| Err(io::ErrorKind::PermissionDenied.into()))?;
+
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].directory.as_path(), path.parent().unwrap());
+        #[cfg(windows)]
+        assert!(targets[0].matches(&path.with_file_name("Config.yaml")));
+        assert!(targets[0].matches(&path));
+        assert!(!targets[0].matches(&path.with_file_name("other.yaml")));
+        Ok(())
     }
 }

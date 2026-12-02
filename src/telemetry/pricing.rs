@@ -14,8 +14,7 @@ struct Rates {
 }
 
 pub(super) fn amounts(metrics: &RequestMetrics) -> (Option<f64>, Option<f64>) {
-    if !metrics.official_provider
-        || metrics.failed
+    if metrics.outcome != super::RequestOutcome::Completed
         || !metrics
             .status
             .is_some_and(|status| (200..300).contains(&status))
@@ -35,7 +34,31 @@ pub(super) fn amounts(metrics: &RequestMetrics) -> (Option<f64>, Option<f64>) {
         return (None, None);
     };
     let prompt_tokens = prompt_tokens(metrics.protocol, usage);
-    let Some(rate) = rates(metrics.protocol, model, prompt_tokens) else {
+    let custom = metrics
+        .pricing
+        .get(model)
+        .or_else(|| metrics.pricing.get(&metrics.model));
+    let rate = if let Some(price) = custom {
+        // Custom tariffs specify only read, uncached input and output rates.
+        // Cache write prices depend on the provider and TTL.
+        if usage.cache_creation_input_tokens.unwrap_or(0) > 0
+            || usage.cache_write_5m.unwrap_or(0) > 0
+            || usage.cache_write_1h.unwrap_or(0) > 0
+        {
+            return (None, None);
+        }
+        Some(Rates {
+            input: price.input,
+            cached: price.cached_input,
+            output: price.output,
+            paid_cache_writes: false,
+        })
+    } else if metrics.official_provider {
+        rates(metrics.protocol, model, prompt_tokens)
+    } else {
+        None
+    };
+    let Some(rate) = rate else {
         return (None, None);
     };
     let cost = token_cost(metrics.protocol, usage, &rate);
@@ -266,7 +289,8 @@ mod tests {
             model: "gpt-5-2025-08-07".into(),
             session_id: None,
             status: Some(200),
-            failed: false,
+            outcome: crate::telemetry::RequestOutcome::Completed,
+            pricing: Default::default(),
             latency: std::time::Duration::ZERO,
             compression: Some((420, 20)),
             usage: Some(Usage {

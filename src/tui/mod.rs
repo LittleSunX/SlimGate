@@ -226,8 +226,11 @@ fn draw_channels(frame: &mut Frame<'_>, area: Rect, data: &Dashboard, language: 
         let latency = channel
             .p95_ms
             .map_or_else(|| "—".into(), |ms| format!("{ms} {unit}"));
-        let errors = ratio(channel.failed, channel.attempts)
-            .map_or_else(|| "—".into(), |percent| format!("{percent:.1}%"));
+        let errors = ratio(
+            channel.failed,
+            channel.attempts.saturating_sub(channel.cancelled),
+        )
+        .map_or_else(|| "—".into(), |percent| format!("{percent:.1}%"));
         Row::new([
             Cell::from(safe_text(&channel.provider)),
             health,
@@ -274,11 +277,15 @@ fn draw_recent(
 ) {
     let show_session = !session_filtered && area.width >= 92;
     let rows = data.recent.iter().map(|request| {
-        let status = match (request.status, request.failed) {
-            (Some(status), true) => format!("{status} !"),
-            (Some(status), false) => status.to_string(),
-            (None, true) => language.text("Error", "错误").into(),
-            (None, false) => "—".into(),
+        let status = if request.cancelled {
+            language.text("Cancel", "已取消").into()
+        } else {
+            match (request.status, request.failed) {
+                (Some(status), true) => format!("{status} !"),
+                (Some(status), false) => status.to_string(),
+                (None, true) => language.text("Error", "错误").into(),
+                (None, false) => "—".into(),
+            }
         };
         let style = if request.failed {
             Style::new().fg(Color::Red)
@@ -311,7 +318,7 @@ fn draw_recent(
         language.text("Local time", "本地时间"),
         language.text("Channel", "渠道"),
         language.text("Model", "模型"),
-        "HTTP",
+        language.text("Result", "结果"),
         language.text("Saved", "压缩率"),
     ];
     if show_session {

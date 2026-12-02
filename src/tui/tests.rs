@@ -24,6 +24,7 @@ fn renders_complete_bilingual_labels_at_minimum_terminal_size() {
             health: Some("cooldown".into()),
             attempts: 2,
             failed: 1,
+            cancelled: 0,
             p95_ms: Some(38),
         }],
         recent: vec![Recent {
@@ -32,6 +33,7 @@ fn renders_complete_bilingual_labels_at_minimum_terminal_size() {
             model: "test-model".into(),
             status: Some(200),
             failed: false,
+            cancelled: true,
             bytes_before: 100,
             bytes_after: 12,
             session_id: Some("example".into()),
@@ -68,5 +70,6 @@ fn renders_complete_bilingual_labels_at_minimum_terminal_size() {
             assert!(text.contains(&label.replace(' ', "")), "{label}\n{text}");
         }
         assert!(text.contains("test-model"), "{text}");
+        assert!(text.contains(language.text("Cancel", "已取消")), "{text}");
     }
 }

@@ -15,6 +15,7 @@ pub struct Router {
     providers: Vec<Provider>,
     routes: Vec<RouteEntry>,
     discovery_pool: usize,
+    listing_protocols: HashSet<Protocol>,
     state: Mutex<RoutingState>,
 }
 
@@ -205,6 +206,7 @@ impl Router {
                 .collect()
         };
         let discovery_pool = pools.len();
+        let listing_protocols = members.iter().map(|&i| providers[i].protocol).collect();
         pools.push(Self::weighted_pool(members, &providers));
 
         let health = (0..providers.len())
@@ -214,6 +216,7 @@ impl Router {
             providers,
             routes,
             discovery_pool,
+            listing_protocols,
             state: Mutex::new(RoutingState {
                 providers: health,
                 pools,
@@ -261,12 +264,27 @@ impl Router {
     }
 
     pub fn select_listing(&self, excluded: &HashSet<String>) -> Option<Attempt<'_>> {
-        self.select_pool(
-            self.discovery_pool,
-            Protocol::OpenAi,
-            excluded,
-            Instant::now(),
-        )
+        self.select_listing_for(self.default_listing_protocol(), excluded)
+    }
+
+    pub(crate) fn default_listing_protocol(&self) -> Protocol {
+        if !self.supports_listing(Protocol::OpenAi) && self.supports_listing(Protocol::Anthropic) {
+            Protocol::Anthropic
+        } else {
+            Protocol::OpenAi
+        }
+    }
+
+    pub(crate) fn supports_listing(&self, protocol: Protocol) -> bool {
+        self.listing_protocols.contains(&protocol)
+    }
+
+    pub(crate) fn select_listing_for(
+        &self,
+        protocol: Protocol,
+        excluded: &HashSet<String>,
+    ) -> Option<Attempt<'_>> {
+        self.select_pool(self.discovery_pool, protocol, excluded, Instant::now())
     }
 
     pub fn health_snapshot(&self) -> Vec<(String, &'static str)> {
