@@ -237,6 +237,77 @@ async fn wrap_propagates_proxy_urls_and_preserves_an_interactive_agent() -> anyh
     Ok(())
 }
 
+#[tokio::test]
+async fn wrap_resolves_claude_shim_and_passes_temporary_settings_file() -> anyhow::Result<()> {
+    let data = tempfile::tempdir()?;
+    fs::write(
+        data.path().join("config.yaml"),
+        configuration("127.0.0.1:1".parse()?, "unused"),
+    )?;
+    let bin = data.path().join("bin");
+    fs::create_dir_all(&bin)?;
+    let recorded_path = data.path().join("recorded-settings-path.txt");
+    let recorded_body = data.path().join("recorded-settings-body.json");
+
+    #[cfg(windows)]
+    {
+        fs::write(bin.join("claude"), "#!/bin/sh\n")?;
+        fs::write(bin.join("claude.ps1"), "# powershell shim\n")?;
+        fs::write(
+            bin.join("claude.cmd"),
+            format!(
+                "@echo off\r\nif not \"%~1\"==\"--settings\" exit /b 91\r\necho %~2> \"{}\"\r\ncopy /y \"%~2\" \"{}\" >nul\r\nexit /b 0\r\n",
+                recorded_path.display(),
+                recorded_body.display()
+            ),
+        )?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = bin.join("claude");
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" != \"--settings\" ]; then exit 91; fi\nprintf '%s' \"$2\" > '{}'\ncp \"$2\" '{}'\n",
+                recorded_path.display(),
+                recorded_body.display()
+            ),
+        )?;
+        let mut permissions = fs::metadata(&shim)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&shim, permissions)?;
+    }
+
+    let mut paths = vec![bin];
+    if let Some(existing) = env::var_os("PATH") {
+        paths.extend(env::split_paths(&existing));
+    }
+    let joined_path = env::join_paths(paths)?;
+
+    let mut command = cli(data.path());
+    command
+        .env("PATH", joined_path)
+        .args(["wrap", "--", "claude", "-p", "hi"]);
+    let output = timeout(STARTUP_TIMEOUT, command.output()).await??;
+    assert!(
+        output.status.success(),
+        "status={:?} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let temp_settings_path = fs::read_to_string(&recorded_path)?.trim().to_owned();
+    assert!(!Path::new(&temp_settings_path).exists());
+    let settings: Value = serde_json::from_str(&fs::read_to_string(&recorded_body)?)?;
+    let base = settings["env"]["ANTHROPIC_BASE_URL"]
+        .as_str()
+        .expect("ANTHROPIC_BASE_URL must be written to temporary settings");
+    let address: SocketAddr = base.strip_prefix("http://").unwrap().parse()?;
+    assert!(address.ip().is_loopback());
+    Ok(())
+}
+
 async fn wait_for_file(path: &Path) -> Result<(), tokio::time::error::Elapsed> {
     timeout(STARTUP_TIMEOUT, async {
         while !path.is_file() {

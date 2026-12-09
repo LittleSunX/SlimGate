@@ -12,7 +12,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::RwLock;
+use serde_json::{Map, Value, json};
 use slimgate::{config::Config, locale::Language, proxy::Runtime, telemetry::Telemetry};
+use tempfile::TempPath;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::TcpListener,
@@ -558,7 +560,7 @@ pub async fn wrap(
     let session = format!("wrap-{timestamp}-{}", std::process::id());
     let service = Service::start(path, data_dir, Some(session), language).await?;
     let base = format!("http://{}", service.address);
-    let result = run_agent(program, args, &base, language).await;
+    let result = run_agent(program, args, &base, data_dir, language).await;
     let stopped = service.finish().await;
     let status = result?;
     stopped?;
@@ -577,6 +579,7 @@ async fn run_agent(
     program: &OsString,
     args: &[OsString],
     base: &str,
+    data_dir: &Path,
     language: Language,
 ) -> Result<ExitStatus> {
     // The agent shares the foreground process group and handles Ctrl+C itself.
@@ -590,10 +593,20 @@ async fn run_agent(
     };
     #[cfg(windows)]
     let _interrupt = tokio::signal::windows::ctrl_c().ok();
-    let mut child = Command::new(program)
-        .args(args)
+    let resolved = resolve_program(program);
+    let (launch_args, _claude_settings) = prepare_claude_args(&resolved, args, base, data_dir)?;
+    let no_proxy = loopback_no_proxy(
+        std::env::var("NO_PROXY")
+            .ok()
+            .or_else(|| std::env::var("no_proxy").ok())
+            .as_deref(),
+    );
+    let mut child = Command::new(&resolved)
+        .args(&launch_args)
         .env("ANTHROPIC_BASE_URL", base)
         .env("OPENAI_BASE_URL", format!("{base}/v1"))
+        .env("NO_PROXY", &no_proxy)
+        .env("no_proxy", &no_proxy)
         .kill_on_drop(true)
         .spawn()
         .with_context(|| {
@@ -621,6 +634,261 @@ async fn run_agent(
     });
     #[cfg(not(unix))]
     Ok(child.wait().await?)
+}
+
+fn resolve_program(program: &OsStr) -> OsString {
+    #[cfg(windows)]
+    {
+        resolve_windows_program(
+            program,
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("PATHEXT").as_deref(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        program.to_os_string()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_program(
+    program: &OsStr,
+    path_env: Option<&OsStr>,
+    pathext: Option<&OsStr>,
+) -> OsString {
+    let path = Path::new(program);
+    if path.extension().is_some() {
+        return program.to_os_string();
+    }
+    let extensions = windows_executable_extensions(pathext);
+    if path.components().count() > 1 {
+        if path.is_file() {
+            return program.to_os_string();
+        }
+        return find_with_extensions(path, &extensions)
+            .map(PathBuf::into_os_string)
+            .unwrap_or_else(|| program.to_os_string());
+    }
+    if let Some(path_env) = path_env {
+        for directory in std::env::split_paths(path_env) {
+            if let Some(found) = find_with_extensions(&directory.join(program), &extensions) {
+                return found.into_os_string();
+            }
+        }
+    }
+    program.to_os_string()
+}
+
+#[cfg(any(windows, test))]
+fn windows_executable_extensions(pathext: Option<&OsStr>) -> Vec<String> {
+    let raw = pathext
+        .and_then(OsStr::to_str)
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let mut extensions = Vec::new();
+    for item in raw.split(';') {
+        let trimmed = item.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), ".exe" | ".com" | ".cmd" | ".bat")
+            && !extensions.contains(&lower)
+        {
+            extensions.push(lower);
+        }
+    }
+    if extensions.is_empty() {
+        return vec![".exe".into(), ".com".into(), ".cmd".into(), ".bat".into()];
+    }
+    extensions
+}
+
+#[cfg(any(windows, test))]
+fn find_with_extensions(base: &Path, extensions: &[String]) -> Option<PathBuf> {
+    for extension in extensions {
+        let mut candidate = base.as_os_str().to_os_string();
+        candidate.push(extension);
+        let candidate = PathBuf::from(candidate);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_claude_program(program: &OsStr) -> bool {
+    let Some(name) = Path::new(program).file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let stem = name
+        .rsplit_once('.')
+        .filter(|(_, ext)| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "exe" | "cmd" | "bat" | "com"
+            )
+        })
+        .map_or(name, |(stem, _)| stem);
+    #[cfg(windows)]
+    {
+        stem.eq_ignore_ascii_case("claude")
+    }
+    #[cfg(not(windows))]
+    {
+        stem == "claude"
+    }
+}
+
+fn should_inject_claude_settings(args: &[OsString]) -> bool {
+    if let Some(first) = args.first().and_then(|arg| arg.to_str())
+        && matches!(
+            first,
+            "accept-program"
+                | "agents"
+                | "attach"
+                | "auth"
+                | "auto-mode"
+                | "doctor"
+                | "gateway"
+                | "help"
+                | "import"
+                | "install"
+                | "kill"
+                | "logs"
+                | "mcp"
+                | "plugin"
+                | "plugins"
+                | "purge"
+                | "respawn"
+                | "rm"
+                | "setup-token"
+                | "stop"
+                | "ultrareview"
+                | "update"
+                | "upgrade"
+        )
+    {
+        return false;
+    }
+    for arg in args {
+        let Some(text) = arg.to_str() else { continue };
+        if text == "--" {
+            break;
+        }
+        if matches!(text, "-h" | "--help" | "-v" | "--version") {
+            return false;
+        }
+    }
+    true
+}
+
+fn prepare_claude_args(
+    program: &OsStr,
+    args: &[OsString],
+    base: &str,
+    data_dir: &Path,
+) -> Result<(Vec<OsString>, Option<TempPath>)> {
+    if !is_claude_program(program) || !should_inject_claude_settings(args) {
+        return Ok((args.to_vec(), None));
+    }
+    let mut existing = None;
+    for (index, arg) in args.iter().enumerate() {
+        let Some(text) = arg.to_str() else { continue };
+        if text == "--" {
+            break;
+        }
+        if text == "--settings" {
+            existing = args
+                .get(index + 1)
+                .map(|value| (index, true, value.as_os_str()));
+            break;
+        }
+        if let Some(value) = text.strip_prefix("--settings=") {
+            existing = Some((index, false, OsStr::new(value)));
+            break;
+        }
+    }
+    if let Some((index, separate, value)) = existing {
+        let Some(mut settings) = load_settings_object(value) else {
+            return Ok((args.to_vec(), None));
+        };
+        if !set_anthropic_base_url(&mut settings, base) {
+            return Ok((args.to_vec(), None));
+        }
+        let temp = write_claude_settings(data_dir, &Value::Object(settings))?;
+        let mut launch_args = args.to_vec();
+        if separate {
+            launch_args[index + 1] = temp.as_os_str().to_os_string();
+        } else {
+            let mut flag = OsString::from("--settings=");
+            flag.push(temp.as_os_str());
+            launch_args[index] = flag;
+        }
+        return Ok((launch_args, Some(temp)));
+    }
+    let settings = json!({
+        "env": {
+            "ANTHROPIC_BASE_URL": base,
+        }
+    });
+    let temp = write_claude_settings(data_dir, &settings)?;
+    let mut launch_args = Vec::with_capacity(args.len() + 2);
+    launch_args.push(OsString::from("--settings"));
+    launch_args.push(temp.as_os_str().to_os_string());
+    launch_args.extend(args.iter().cloned());
+    Ok((launch_args, Some(temp)))
+}
+
+fn load_settings_object(value: &OsStr) -> Option<Map<String, Value>> {
+    if let Some(text) = value.to_str().map(str::trim)
+        && text.starts_with('{')
+    {
+        return serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|json| json.as_object().cloned());
+    }
+    let content = fs::read_to_string(Path::new(value)).ok()?;
+    serde_json::from_str::<Value>(&content)
+        .ok()
+        .and_then(|json| json.as_object().cloned())
+}
+
+fn set_anthropic_base_url(settings: &mut Map<String, Value>, base: &str) -> bool {
+    let env = settings
+        .entry("env")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(env) = env.as_object_mut() else {
+        return false;
+    };
+    env.insert("ANTHROPIC_BASE_URL".into(), Value::String(base.to_owned()));
+    true
+}
+
+fn write_claude_settings(data_dir: &Path, settings: &Value) -> Result<TempPath> {
+    let mut file = tempfile::Builder::new()
+        .prefix("wrap-claude-")
+        .suffix(".json")
+        .tempfile_in(data_dir)
+        .context("Could not create temporary Claude settings file")?;
+    serde_json::to_writer(&mut file, settings)
+        .context("Could not write temporary Claude settings")?;
+    file.flush()
+        .context("Could not flush temporary Claude settings")?;
+    Ok(file.into_temp_path())
+}
+
+fn loopback_no_proxy(existing: Option<&str>) -> String {
+    let mut entries: Vec<String> = existing
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for host in ["127.0.0.1", "localhost"] {
+        if !entries.iter().any(|entry| entry.eq_ignore_ascii_case(host)) {
+            entries.push(host.into());
+        }
+    }
+    entries.join(",")
 }
 
 async fn shutdown(language: Language) {
@@ -657,5 +925,129 @@ mod tests {
         assert!(targets[0].matches(&path));
         assert!(!targets[0].matches(&path.with_file_name("other.yaml")));
         Ok(())
+    }
+
+    #[test]
+    fn injects_and_merges_temporary_claude_settings_without_touching_user_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = "http://127.0.0.1:45678";
+
+        let (args, temp) = prepare_claude_args(
+            OsStr::new("claude.cmd"),
+            &[OsString::from("-p"), OsString::from("hello")],
+            base,
+            dir.path(),
+        )?;
+        let temp = temp.expect("claude launch should receive temporary settings");
+        let temp_path = temp.to_path_buf();
+        assert_eq!(args.len(), 4);
+        assert_eq!(args[0], "--settings");
+        assert_eq!(args[1], temp_path.as_os_str());
+        assert_eq!(args[2], "-p");
+        assert_eq!(args[3], "hello");
+        let written: Value = serde_json::from_str(&fs::read_to_string(&temp_path)?)?;
+        assert_eq!(written["env"]["ANTHROPIC_BASE_URL"], base);
+        drop(temp);
+        assert!(!temp_path.exists());
+
+        let user_settings = dir.path().join("custom.json");
+        let original =
+            r#"{"model":"opus","env":{"ANTHROPIC_BASE_URL":"https://old.example","FOO":"bar"}}"#;
+        fs::write(&user_settings, original)?;
+        let (merged_args, merged_temp) = prepare_claude_args(
+            OsStr::new("claude"),
+            &[
+                OsString::from("--settings"),
+                user_settings.as_os_str().to_os_string(),
+            ],
+            base,
+            dir.path(),
+        )?;
+        let merged_temp = merged_temp.expect("existing --settings should be merged into temp file");
+        assert_eq!(merged_args[1], merged_temp.as_os_str());
+        let merged: Value = serde_json::from_str(&fs::read_to_string(&merged_temp)?)?;
+        assert_eq!(merged["model"], "opus");
+        assert_eq!(merged["env"]["FOO"], "bar");
+        assert_eq!(merged["env"]["ANTHROPIC_BASE_URL"], base);
+        assert_eq!(fs::read_to_string(&user_settings)?, original);
+
+        let (inline_args, inline_temp) = prepare_claude_args(
+            OsStr::new("/usr/local/bin/claude"),
+            &[OsString::from("--settings={\"model\":\"sonnet\"}")],
+            base,
+            dir.path(),
+        )?;
+        let inline_temp = inline_temp.expect("inline --settings= should be merged into temp file");
+        assert_eq!(
+            inline_args[0],
+            OsString::from(format!("--settings={}", inline_temp.display()))
+        );
+        let inline: Value = serde_json::from_str(&fs::read_to_string(&inline_temp)?)?;
+        assert_eq!(inline["model"], "sonnet");
+        assert_eq!(inline["env"]["ANTHROPIC_BASE_URL"], base);
+
+        let (_, skipped_help) = prepare_claude_args(
+            OsStr::new("claude"),
+            &[OsString::from("--help")],
+            base,
+            dir.path(),
+        )?;
+        assert!(skipped_help.is_none());
+
+        let (_, skipped_subcommand) = prepare_claude_args(
+            OsStr::new("claude"),
+            &[OsString::from("mcp"), OsString::from("list")],
+            base,
+            dir.path(),
+        )?;
+        assert!(skipped_subcommand.is_none());
+
+        let (_, skipped_other) = prepare_claude_args(
+            OsStr::new("codex"),
+            &[OsString::from("exec")],
+            base,
+            dir.path(),
+        )?;
+        assert!(skipped_other.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_windows_cmd_shim_and_respects_pathext_order() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let npm = dir.path().join("npm");
+        let native = dir.path().join("native");
+        fs::create_dir_all(&npm)?;
+        fs::create_dir_all(&native)?;
+        fs::write(npm.join("claude"), "#!/bin/sh\n")?;
+        fs::write(npm.join("claude.ps1"), "# powershell\n")?;
+        fs::write(npm.join("claude.cmd"), "@echo off\r\n")?;
+        fs::write(native.join("claude.exe"), "exe")?;
+
+        let path_npm_first = std::env::join_paths([&npm, &native]).unwrap();
+        let resolved = resolve_windows_program(
+            OsStr::new("claude"),
+            Some(&path_npm_first),
+            Some(OsStr::new(".COM;.EXE;.BAT;.CMD;.PS1")),
+        );
+        assert_eq!(resolved, npm.join("claude.cmd").into_os_string());
+
+        let path_native_first = std::env::join_paths([&native, &npm]).unwrap();
+        let resolved_native = resolve_windows_program(
+            OsStr::new("claude"),
+            Some(&path_native_first),
+            Some(OsStr::new(".COM;.EXE;.BAT;.CMD")),
+        );
+        assert_eq!(resolved_native, native.join("claude.exe").into_os_string());
+        Ok(())
+    }
+
+    #[test]
+    fn appends_loopback_hosts_to_no_proxy_without_duplicates() {
+        assert_eq!(loopback_no_proxy(None), "127.0.0.1,localhost");
+        assert_eq!(
+            loopback_no_proxy(Some("internal.corp, 127.0.0.1")),
+            "internal.corp,127.0.0.1,localhost"
+        );
     }
 }

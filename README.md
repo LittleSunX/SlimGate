@@ -67,15 +67,25 @@ SlimGate 显式接管以下 5 个标准端点，接受最大 **64 MiB** 的 JSON
 
 ### 安装
 
-从源码构建安装需要 **Rust stable** 与目标平台对应的 **C 编译工具链**：
+**预编译二进制一键安装（推荐）：**
+
+```sh
+# macOS / Linux
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/LittleSunX/SlimGate/releases/latest/download/slimgate-installer.sh | sh
+```
+
+```powershell
+# Windows (PowerShell，装完后重开终端生效)
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/LittleSunX/SlimGate/releases/latest/download/slimgate-installer.ps1 | iex"
+```
+
+也可以直接从 [GitHub Releases](https://github.com/LittleSunX/SlimGate/releases) 下载对应平台压缩包，或从源码构建安装（需 **Rust stable** 与目标平台对应的 **C 编译工具链**）：
 
 ```sh
 cargo install --path . --locked
 ```
 
-> 项目同时通过 `cargo-dist` 与 GitHub Actions 提供 Windows、Linux（musl）和 macOS 预编译二进制包，以及 Shell、PowerShell 和 Homebrew 安装方式（详见 [构建与发布](#构建与发布)）。
-
-### 方式一：临时包裹启动（推荐）
+### 方式一：临时包裹启动（推荐，零修改客户端配置）
 
 生成初始配置后，用 `slimgate wrap` 直接启动你的 Coding Agent：
 
@@ -85,7 +95,8 @@ slimgate wrap -- claude
 ```
 
 - `slimgate init` 会根据环境变量 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` 自动选择默认上游，并在 `~/.slimgate/config.yaml` 写入配置（不会覆盖已有配置）。
-- `slimgate wrap` 会启动一个本地临时端口代理、为子进程注入 `ANTHROPIC_BASE_URL` 和 `OPENAI_BASE_URL`、生成独立会话 ID（日志中可见），并在 Agent 退出时自动优雅关闭代理。
+- `slimgate wrap` 会启动一个本地临时端口代理、为子进程注入 `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` 与本地回环 `NO_PROXY`、生成独立会话 ID（日志中可见），并在 Agent 退出时自动优雅关闭代理；Windows 下自动解析 npm 安装的 `.cmd` / `.bat` 命令封装。
+- 包裹 `claude` 时，`slimgate wrap` 会自动通过临时 `--settings` 文件在当次会话覆盖 `ANTHROPIC_BASE_URL`（退出自动清理），**不修改 `~/.claude/settings.json`**，即使原配置中已固定了第三方中转或 DeepSeek 地址也能无侵入接管。
 - 前台 `Ctrl+C` 由 Agent 自身接收处理，可正常用于中断当前生成轮次。
 
 ### 方式二：独立常驻运行
