@@ -84,13 +84,13 @@ fn read_dashboard(database: &mut Connection, session: Option<&str>) -> rusqlite:
         [],
         |row| row.get(0),
     )?;
-    let totals = read_totals(&transaction, midnight, session)?;
     // A standalone dashboard may open a database written by an older proxy.
     let cancelled = if crate::telemetry::has_cancelled_column(&transaction)? {
         "cancelled"
     } else {
         "0"
     };
+    let totals = read_totals(&transaction, midnight, session, cancelled)?;
     let channels = read_channels(&transaction, midnight, cancelled)?;
     let recent = read_recent(&transaction, session, cancelled)?;
     transaction.commit()?;
@@ -105,6 +105,7 @@ fn read_totals(
     connection: &Connection,
     midnight: i64,
     session: Option<&str>,
+    cancelled: &str,
 ) -> rusqlite::Result<Totals> {
     let (filter, parameter): (_, &dyn ToSql) = if session.is_some() {
         ("session_id = ?1", &session)
@@ -113,7 +114,7 @@ fn read_totals(
     };
     connection.query_row(
         &format!("SELECT COUNT(*), SUM(cost_usd),
-                COALESCE(SUM(cost_usd IS NULL AND (
+                COALESCE(SUM(cost_usd IS NULL AND failed = 0 AND NOT {cancelled} AND (
                     input_tokens IS NOT NULL OR output_tokens IS NOT NULL
                     OR cache_read_input_tokens IS NOT NULL OR cache_creation_input_tokens IS NOT NULL
                 )), 0),
@@ -258,8 +259,16 @@ mod tests {
                     ('older','live','open',CAST(unixepoch('subsec') * 1000 AS INTEGER) + 30000),
                     ('alive','idle','half-open',CAST(unixepoch('subsec') * 1000 AS INTEGER) + 60000),
                     ('dead','offline','open',1), ('dead','removed','open',1);")?;
-            database.execute("INSERT INTO requests (recorded_at,provider,protocol,model,failed,cancelled,latency_ms)
-                 VALUES (unixepoch(),'live','openai','interrupted',0,1,9999)", [])?;
+            database.execute(
+                "INSERT INTO requests (recorded_at,provider,protocol,model,failed,cancelled,latency_ms,input_tokens)
+                 VALUES (unixepoch(),'live','openai','interrupted',0,1,9999,500)",
+                [],
+            )?;
+            database.execute(
+                "INSERT INTO requests (recorded_at,provider,protocol,model,failed,cancelled,latency_ms,input_tokens)
+                 VALUES (unixepoch(),'offline','openai','mid-error',1,0,15,500)",
+                [],
+            )?;
         }
         if directory.path().join("telemetry.sqlite3-shm").exists() {
             std::fs::remove_file(directory.path().join("telemetry.sqlite3-shm"))?;
@@ -286,10 +295,11 @@ mod tests {
         assert_eq!(offline.health, None);
         assert_eq!(
             (offline.attempts, offline.failed, offline.p95_ms),
-            (2, 1, Some(70))
+            (3, 2, Some(70))
         );
         let today = reader.read(None)?.unwrap();
-        assert_eq!(today.totals.attempts, 23);
+        assert_eq!(today.totals.attempts, 24);
+        assert_eq!(today.totals.unpriced, 0);
         assert!(
             today
                 .recent

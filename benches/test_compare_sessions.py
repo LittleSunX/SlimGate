@@ -34,6 +34,34 @@ class Upstream(BaseHTTPRequestHandler):
 
 
 class ComparisonTest(unittest.TestCase):
+    def test_summarize_arm_treats_partial_missing_cached_tokens_as_zero(self):
+        rows = [
+            {
+                "input_tokens": 1000,
+                "cached_tokens": None,
+                "output_tokens": 10,
+                "estimated_cost_usd": 0.001,
+                "bytes_removed": 500,
+                "task_passed": True,
+            },
+            {
+                "input_tokens": 1000,
+                "cached_tokens": 800,
+                "output_tokens": 10,
+                "estimated_cost_usd": 0.0005,
+                "bytes_removed": 500,
+                "task_passed": True,
+            },
+        ]
+        summary = compare_sessions.summarize_arm(rows)
+        self.assertEqual(summary["cached_tokens"], 800)
+        self.assertAlmostEqual(summary["cache_hit_ratio"], 0.4)
+
+        all_missing = [dict(row, cached_tokens=None) for row in rows]
+        missing_summary = compare_sessions.summarize_arm(all_missing)
+        self.assertIsNone(missing_summary["cached_tokens"])
+        self.assertIsNone(missing_summary["cache_hit_ratio"])
+
     def test_report_and_task_mismatch(self):
         binary = Path(os.environ.get("SLIMGATE_BINARY", "target/debug/slimgate")).resolve()
         if os.name == "nt" and not binary.suffix:

@@ -81,6 +81,25 @@ def run_arm(args, provider, fixture, enabled, directory):
     return [dict(zip(keys, row), task_passed=passed) for row, passed in zip(rows, answers)]
 
 
+def summarize_arm(rows):
+    totals = {}
+    for key in ["input_tokens", "cached_tokens", "output_tokens", "estimated_cost_usd", "bytes_removed"]:
+        values = [row[key] for row in rows]
+        if key == "cached_tokens":
+            totals[key] = (
+                None if all(value is None for value in values) else sum(value or 0 for value in values)
+            )
+        else:
+            totals[key] = None if None in values else sum(values)
+    totals["cache_hit_ratio"] = (
+        totals["cached_tokens"] / totals["input_tokens"]
+        if totals["input_tokens"] and totals["cached_tokens"] is not None
+        else None
+    )
+    totals["tasks_passed"] = sum(row["task_passed"] for row in rows)
+    return totals
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default="slimgate")
@@ -124,14 +143,7 @@ def main():
             report["pairs"].append(pair)
     for arm in ("original", "compressed"):
         rows = [row for pair in report["pairs"] for row in pair[arm]]
-        totals = {}
-        for key in ["input_tokens", "cached_tokens", "output_tokens", "estimated_cost_usd", "bytes_removed"]:
-            values = [row[key] for row in rows]
-            totals[key] = None if None in values else sum(values)
-        totals["cache_hit_ratio"] = (totals["cached_tokens"] / totals["input_tokens"]
-                                     if totals["input_tokens"] and totals["cached_tokens"] is not None else None)
-        totals["tasks_passed"] = sum(row["task_passed"] for row in rows)
-        report[arm] = totals
+        report[arm] = summarize_arm(rows)
     before, after = report["original"]["estimated_cost_usd"], report["compressed"]["estimated_cost_usd"]
     report["estimated_cost_difference_usd"] = before - after if before is not None and after is not None else None
     print(json.dumps(report, indent=2))

@@ -17,4 +17,7 @@ jobs:
       - run: cargo +stable fmt --all --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
-      - run: python benches/test_compare_sessions.py
+      - if: runner.os != 'Windows'
+        run: python3 benches/test_compare_sessions.py
+      - if: runner.os == 'Windows'
+        run: python benches/test_compare_sessions.py

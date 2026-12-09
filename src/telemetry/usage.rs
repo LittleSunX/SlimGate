@@ -49,17 +49,11 @@ impl UsageObserver {
     pub fn push(&mut self, chunk: &[u8]) {
         match &mut self.body {
             Observation::Sse(frames) => {
+                let protocol = self.protocol;
+                let usage = &mut self.usage;
+                let terminal = &mut self.terminal;
                 frames.push(chunk, |event_kind, data| {
-                    let kind = if data.trim_ascii() == b"[DONE]" {
-                        Some(RequestOutcome::Completed)
-                    } else {
-                        self.usage.observe(self.protocol, data)
-                    };
-                    for outcome in [event_kind, kind].into_iter().flatten() {
-                        if self.terminal != Some(RequestOutcome::Failed) {
-                            self.terminal = Some(outcome);
-                        }
-                    }
+                    observe_sse_event(protocol, usage, terminal, event_kind, data);
                 });
             }
             Observation::Json(data) => {
@@ -74,7 +68,15 @@ impl UsageObserver {
         }
     }
 
-    pub(crate) fn outcome(&self, at_eof: bool) -> RequestOutcome {
+    pub(crate) fn outcome(&mut self, at_eof: bool) -> RequestOutcome {
+        if at_eof && let Observation::Sse(frames) = &mut self.body {
+            let protocol = self.protocol;
+            let usage = &mut self.usage;
+            let terminal = &mut self.terminal;
+            frames.finish(|event_kind, data| {
+                observe_sse_event(protocol, usage, terminal, event_kind, data);
+            });
+        }
         match (&self.body, self.terminal, at_eof) {
             (_, Some(result), _) => result,
             (Observation::Sse(_), None, true) => RequestOutcome::Failed,
@@ -84,14 +86,44 @@ impl UsageObserver {
     }
 
     pub fn finish(mut self) -> Option<Usage> {
-        if let Observation::Json(Some(data)) = self.body {
-            self.usage.observe(self.protocol, &data);
+        match &mut self.body {
+            Observation::Sse(frames) => {
+                let protocol = self.protocol;
+                let usage = &mut self.usage;
+                let terminal = &mut self.terminal;
+                frames.finish(|event_kind, data| {
+                    observe_sse_event(protocol, usage, terminal, event_kind, data);
+                });
+            }
+            Observation::Json(Some(data)) => {
+                self.usage.observe(self.protocol, data);
+            }
+            Observation::Json(None) => {}
         }
         let has_usage = self.usage.input_tokens.is_some()
             || self.usage.output_tokens.is_some()
             || self.usage.cache_read_input_tokens.is_some()
             || self.usage.cache_creation_input_tokens.is_some();
         has_usage.then_some(self.usage)
+    }
+}
+
+fn observe_sse_event(
+    protocol: Protocol,
+    usage: &mut Usage,
+    terminal: &mut Option<RequestOutcome>,
+    event_kind: Option<RequestOutcome>,
+    data: &[u8],
+) {
+    let kind = if data.trim_ascii() == b"[DONE]" {
+        Some(RequestOutcome::Completed)
+    } else {
+        usage.observe(protocol, data)
+    };
+    for outcome in [event_kind, kind].into_iter().flatten() {
+        if *terminal != Some(RequestOutcome::Failed) {
+            *terminal = Some(outcome);
+        }
     }
 }
 
@@ -171,6 +203,21 @@ impl SseFrames {
         }
         self.line.clear();
         self.skipped_line = false;
+    }
+
+    fn finish(&mut self, mut emit: impl FnMut(Option<RequestOutcome>, &[u8])) {
+        if !self.line.is_empty() || self.skipped_line {
+            self.finish_line(&mut emit);
+        }
+        if self.event_kind.is_some() || (!self.skipped_event && !self.data.is_empty()) {
+            emit(
+                self.event_kind,
+                if self.skipped_event { &[] } else { &self.data },
+            );
+        }
+        self.event_kind = None;
+        self.data.clear();
+        self.skipped_event = false;
     }
 }
 
@@ -364,6 +411,23 @@ mod tests {
             stream.push(b"data: [DONE]\n\n");
             assert_eq!(stream.outcome(true), RequestOutcome::Failed);
         }
+
+        let mut trailing_done = UsageObserver::new(Protocol::OpenAi, true);
+        trailing_done.push(b"data: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\n");
+        trailing_done.push(b"data: [DONE]");
+        assert_eq!(trailing_done.outcome(false), RequestOutcome::Cancelled);
+        assert_eq!(trailing_done.outcome(true), RequestOutcome::Completed);
+        assert_eq!(trailing_done.finish().unwrap().output_tokens, Some(4));
+
+        let mut trailing_stop = UsageObserver::new(Protocol::Anthropic, true);
+        trailing_stop.push(b"event: message_delta\ndata: {\"usage\":{\"output_tokens\":9}}\n\n");
+        trailing_stop.push(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n");
+        assert_eq!(trailing_stop.outcome(true), RequestOutcome::Completed);
+        assert_eq!(trailing_stop.finish().unwrap().output_tokens, Some(9));
+
+        let mut truncated = UsageObserver::new(Protocol::OpenAi, true);
+        truncated.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"hel");
+        assert_eq!(truncated.outcome(true), RequestOutcome::Failed);
     }
 
     #[test]

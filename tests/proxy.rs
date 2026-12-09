@@ -320,6 +320,75 @@ async fn rejects_excess_large_uploads_before_reading_their_body() -> anyhow::Res
     Ok(())
 }
 
+#[tokio::test]
+async fn releases_large_slot_for_small_chunked_requests_while_waiting_on_upstream()
+-> anyhow::Result<()> {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpStream,
+        sync::Semaphore,
+        time::timeout,
+    };
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let upstream = serve(Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |body: Bytes| {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    if body.windows(11).any(|window| window == b"\"hold\":true") {
+                        entered.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                    }
+                    "{}"
+                }
+            }
+        }),
+    ))
+    .await;
+    let config = Config::from_yaml(&format!(
+        "providers: [{{name: test, protocol: openai, base_url: '{}'}}]",
+        upstream.url("")
+    ))?;
+    let proxy = serve(proxy::app(config)?).await;
+    let payload = r#"{"model":"test","hold":true}"#;
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+        payload.len()
+    );
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let address = proxy.address;
+        let request = request.clone();
+        held.push(tokio::spawn(async move {
+            let mut socket = TcpStream::connect(address).await?;
+            socket.write_all(request.as_bytes()).await?;
+            let mut status = String::new();
+            BufReader::new(socket).read_line(&mut status).await?;
+            anyhow::Ok(status)
+        }));
+    }
+    timeout(Duration::from_secs(4), entered.acquire_many(4))
+        .await??
+        .forget();
+    client()
+        .post(proxy.url("/v1/chat/completions"))
+        .body(json!({"model":"test","padding":"x".repeat(70_000)}).to_string())
+        .send()
+        .await?
+        .error_for_status()?;
+    release.add_permits(4);
+    for task in held {
+        let status = timeout(Duration::from_secs(4), task).await???;
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    }
+    Ok(())
+}
+
 fn sse(body: impl Into<Body>) -> Response {
     Response::builder()
         .header("content-type", "text/event-stream")

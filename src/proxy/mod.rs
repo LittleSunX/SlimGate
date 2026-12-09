@@ -258,7 +258,7 @@ async fn forward(
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     // Hold the slot through upstream selection and retries: each may need the parsed body.
-    let _slot =
+    let mut slot =
         if !endpoint.is_model_listing() && size.upper().is_none_or(|n| n >= LARGE_JSON as u64) {
             match runtime.large_requests.try_acquire() {
                 Ok(permit) => Some(permit),
@@ -286,11 +286,15 @@ async fn forward(
             Ok(bytes) => bytes,
             Err(error) => return error.into_response(),
         };
+        if bytes.len() < LARGE_JSON {
+            slot = None;
+        }
         match GatewayBody::prepare(&runtime, snapshot.clone(), bytes, protocol).await {
             Ok(body) => Some(body),
             Err(error) => return error.response(protocol),
         }
     };
+    let _slot = slot;
     let compression = body.as_ref().and_then(|body| body.compression);
     let session_id = headers
         .get("x-session-id")
@@ -536,7 +540,7 @@ impl ResponseObservation {
 impl Drop for ResponseObservation {
     fn drop(&mut self) {
         if let Some(mut metrics) = self.metrics.take() {
-            if let Some(observer) = self.observer.take() {
+            if let Some(mut observer) = self.observer.take() {
                 metrics.outcome = observer.outcome(self.at_eof || self.remaining == Some(0));
                 metrics.usage = observer.finish();
             } else if metrics.outcome == RequestOutcome::Cancelled {
