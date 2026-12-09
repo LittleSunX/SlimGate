@@ -27,6 +27,13 @@ storage:
   telemetry_retention_days: 30
   telemetry_max_rows: 100000
 
+# 可选：每日 / 单会话预算护栏（支持 warn | fallback_tier | block）
+# budget:
+#   daily_usd: 15.0
+#   session_usd: 3.0
+#   action: fallback_tier
+#   fallback_min_tier: 2
+
 providers:
   - name: anthropic-main
     protocol: anthropic
@@ -35,7 +42,8 @@ providers:
     weight: 10
     tier: 1
 
-  # 启用备用渠道时，同时将其名称加入下方对应路由的 providers 列表。
+  # 启用备用渠道时，同时将其名称加入下方对应路由的 providers 列表；
+  # 也可将 protocol: openai 的上游放入 claude-* 路由作为跨协议兜底（需配置 model_map）。
   # - name: openrouter-backup
   #   protocol: anthropic
   #   base_url: "https://openrouter.ai/api"

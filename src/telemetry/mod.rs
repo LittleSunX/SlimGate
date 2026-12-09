@@ -1,8 +1,9 @@
-mod pricing;
+pub mod pricing;
 pub mod stats;
 mod usage;
 
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -14,10 +15,12 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use rusqlite::{Connection, TransactionBehavior, params};
 use tokio::sync::mpsc;
 
-use crate::config::{Config, ModelPrice, Protocol, Storage};
+use crate::config::{Budget, BudgetAction, Config, ModelPrice, Protocol, Storage};
+pub use pricing::BuiltinPlatform;
 pub use usage::{Usage, UsageObserver};
 
 const QUEUE_CAPACITY: usize = 1_024;
@@ -92,7 +95,136 @@ pub struct RequestMetrics {
     pub usage: Option<Usage>,
     pub provider_health: Option<String>,
     pub official_provider: bool,
+    pub builtin_platform: Option<BuiltinPlatform>,
     pub pricing: Arc<std::collections::BTreeMap<String, ModelPrice>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BudgetScope {
+    Daily,
+    Session,
+}
+
+impl BudgetScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Session => "session",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BudgetViolation {
+    pub scope: BudgetScope,
+    pub spent_usd: f64,
+    pub limit_usd: f64,
+    pub action: BudgetAction,
+    pub fallback_min_tier: u32,
+}
+
+#[derive(Default)]
+struct SpendState {
+    daily_usd: f64,
+    next_midnight_unix: i64,
+    sessions: HashMap<String, f64>,
+}
+
+struct SpendTracker {
+    state: Mutex<SpendState>,
+}
+
+impl SpendTracker {
+    fn from_database(connection: &Connection) -> Self {
+        let (today_start, next_midnight): (i64, i64) = connection
+            .query_row(
+                "SELECT unixepoch('now', 'localtime', 'start of day', 'utc'),
+                        unixepoch('now', 'localtime', 'start of day', '+1 day', 'utc')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap_or_else(|_| {
+                let now = unix_millis() / 1000;
+                (now - (now % 86_400), now - (now % 86_400) + 86_400)
+            });
+
+        let daily_usd: f64 = connection
+            .query_row(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) FROM requests WHERE recorded_at >= ?1",
+                [today_start],
+                |row| row.get(0),
+            )
+            .unwrap_or(0.0);
+
+        let mut sessions = HashMap::new();
+        if let Ok(mut stmt) = connection.prepare(
+            "SELECT session_id, COALESCE(SUM(cost_usd), 0.0)
+             FROM requests
+             WHERE session_id IS NOT NULL AND cost_usd IS NOT NULL
+             GROUP BY session_id",
+        ) && let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        }) {
+            for row in rows.flatten() {
+                sessions.insert(row.0, row.1);
+            }
+        }
+
+        Self {
+            state: Mutex::new(SpendState {
+                daily_usd,
+                next_midnight_unix: next_midnight,
+                sessions,
+            }),
+        }
+    }
+
+    fn record(&self, now_unix: i64, session_id: Option<&str>, cost_usd: f64) {
+        if !cost_usd.is_finite() || cost_usd <= 0.0 {
+            return;
+        }
+        let mut state = self.state.lock();
+        if now_unix >= state.next_midnight_unix && state.next_midnight_unix > 0 {
+            state.daily_usd = 0.0;
+            while state.next_midnight_unix <= now_unix {
+                state.next_midnight_unix += 86_400;
+            }
+        }
+        state.daily_usd += cost_usd;
+        if let Some(session) = session_id {
+            *state.sessions.entry(session.to_owned()).or_insert(0.0) += cost_usd;
+        }
+    }
+
+    fn daily_spend(&self, now_unix: i64) -> f64 {
+        let mut state = self.state.lock();
+        if now_unix >= state.next_midnight_unix && state.next_midnight_unix > 0 {
+            state.daily_usd = 0.0;
+            while state.next_midnight_unix <= now_unix {
+                state.next_midnight_unix += 86_400;
+            }
+        }
+        state.daily_usd
+    }
+
+    fn session_spend(&self, session_id: &str) -> f64 {
+        self.state
+            .lock()
+            .sessions
+            .get(session_id)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    fn refresh_midnight(&self, connection: &Connection) {
+        if let Ok(next_midnight) = connection.query_row(
+            "SELECT unixepoch('now', 'localtime', 'start of day', '+1 day', 'utc')",
+            [],
+            |row| row.get::<_, i64>(0),
+        ) {
+            self.state.lock().next_midnight_unix = next_midnight;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -100,6 +232,7 @@ pub struct Telemetry {
     sender: mpsc::Sender<Message>,
     dropped: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
+    spend: Arc<SpendTracker>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -155,6 +288,8 @@ impl Telemetry {
         }
         migration.commit()?;
 
+        let spend = Arc::new(SpendTracker::from_database(&connection));
+        let spend_for_writer = Arc::clone(&spend);
         let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let dropped_for_writer = Arc::clone(&dropped);
@@ -184,6 +319,7 @@ impl Telemetry {
                 batch.clear();
                 if last_maintenance.elapsed() >= Duration::from_secs(60) {
                     maintain_database(&mut connection, &storage);
+                    spend_for_writer.refresh_midnight(&connection);
                     last_maintenance = std::time::Instant::now();
                 }
                 let dropped = dropped_for_writer.swap(0, Ordering::Relaxed);
@@ -200,23 +336,72 @@ impl Telemetry {
                 sender,
                 dropped,
                 stopping: Arc::new(AtomicBool::new(false)),
+                spend,
             },
             writer,
         ))
     }
 
     pub fn record(&self, metrics: RequestMetrics) {
+        let now_unix = unix_millis() / 1000;
+        if let (Some(cost), _) = pricing::amounts(&metrics) {
+            self.spend
+                .record(now_unix, metrics.session_id.as_deref(), cost);
+        }
         if !self.stopping.load(Ordering::Acquire)
             && self
                 .sender
                 .try_send(Message::Request(Box::new(TimedRequest {
-                    recorded_at: unix_millis() / 1000,
+                    recorded_at: now_unix,
                     metrics,
                 })))
                 .is_err()
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub fn daily_spend_usd(&self) -> f64 {
+        self.spend.daily_spend(unix_millis() / 1000)
+    }
+
+    pub fn session_spend_usd(&self, session_id: &str) -> f64 {
+        self.spend.session_spend(session_id)
+    }
+
+    pub fn check_budget(
+        &self,
+        budget: &Budget,
+        session_id: Option<&str>,
+    ) -> Option<BudgetViolation> {
+        if !budget.is_enabled() {
+            return None;
+        }
+        if let Some(limit) = budget.daily_usd {
+            let spent = self.daily_spend_usd();
+            if spent >= limit {
+                return Some(BudgetViolation {
+                    scope: BudgetScope::Daily,
+                    spent_usd: spent,
+                    limit_usd: limit,
+                    action: budget.action,
+                    fallback_min_tier: budget.fallback_min_tier,
+                });
+            }
+        }
+        if let (Some(limit), Some(session)) = (budget.session_usd, session_id) {
+            let spent = self.session_spend_usd(session);
+            if spent >= limit {
+                return Some(BudgetViolation {
+                    scope: BudgetScope::Session,
+                    spent_usd: spent,
+                    limit_usd: limit,
+                    action: budget.action,
+                    fallback_min_tier: budget.fallback_min_tier,
+                });
+            }
+        }
+        None
     }
 
     pub fn publish_health(&self, instance: &str, snapshot: Vec<ProviderHealth>) {
@@ -428,6 +613,7 @@ mod tests {
                 usage: None,
                 provider_health: None,
                 official_provider: false,
+                builtin_platform: None,
             });
         }
         telemetry.publish_health(
@@ -482,6 +668,7 @@ mod tests {
                     usage: observer.finish(),
                     provider_health: Some("Closed".into()),
                     official_provider: true,
+                    builtin_platform: None,
                 },
             }],
             &Storage::default(),

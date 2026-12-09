@@ -13,6 +13,9 @@
   - `compact_search_results`：面向 `Grep` / `Glob` / `rg` / `find` 提取公共目录前缀（支持 Unix 与 Windows 盘符路径）并折叠超大文件列表与单文件刷屏匹配。
 - **分层触发阈值**：新增 `compression.structured_min_chars`（默认 `800` 字符）用于触发结构化规则，兜底 `head_tail_truncate` 仍沿用较高阈值 `compression.min_chars`（默认 `2000` 字符）。
 - **压缩调试命令（`slim compress`）**：支持从文件、标准输入或完整请求 JSON（`--protocol anthropic|openai`）本地测试压缩效果，提供 `--dry-run` 逐规则命中明细、`--tool` / `--command` 上下文模拟、`--rules` / 阈值覆盖与 `--json` 输出。
+- **Anthropic → OpenAI 跨协议透明转换（`src/protocol/translate.rs`、`src/proxy/`、`src/router/`）**：支持 Claude Code 等 Anthropic 客户端直接接入或 `429` Tier 2 故障切换至 OpenAI Chat Completions 上游，完整转换 `system`、`tools`、`tool_use`、`tool_result`、图片块、流式 SSE 增量工具调用与非流式响应，并在纯 OpenAI 上游时本地响应 `/v1/messages/count_tokens`。
+- **预算护栏与自动降级（`src/config/`、`src/telemetry/`、`src/proxy/`）**：新增 `budget.daily_usd`、`budget.session_usd`、`budget.action`（`warn` / `fallback_tier` / `block`）与 `budget.fallback_min_tier`，基于内存实时账本（启动时从 SQLite 预热并自动跨日重置）在热路径零磁盘开销完成预算控制，响应附带 `x-slim-budget-action` 与 `x-slim-budget-status`。
+- **扩充内置定价表与平台预设（`src/telemetry/pricing.rs`、`src/main.rs`）**：内置覆盖 Anthropic、OpenAI、DeepSeek、OpenRouter（含 `vendor/model` 解析）、GLM、Kimi、Qwen 与 MiniMax 定价表；`slim init` 新增 `--preset` 一键生成主流平台配置，自动识别上游时同步填充对应参考定价。
 
 ### 变更（Changed）
 

@@ -225,7 +225,8 @@ impl Router {
     }
 
     fn weighted_pool(mut indices: Vec<usize>, providers: &[Provider]) -> Vec<WeightedProvider> {
-        indices.sort_by_key(|&i| providers[i].tier);
+        // Stable sort by (tier, protocol == OpenAi) so native Anthropic precedes bridged OpenAi in the same tier.
+        indices.sort_by_key(|&i| (providers[i].tier, providers[i].protocol == Protocol::OpenAi));
         indices
             .into_iter()
             .map(|index| WeightedProvider {
@@ -241,9 +242,52 @@ impl Router {
         model: &str,
         excluded: &HashSet<String>,
     ) -> Option<Attempt<'_>> {
-        self.select_at(protocol, model, excluded, Instant::now())
+        self.select_with_options(protocol, model, excluded, false, 1, Instant::now())
     }
 
+    pub fn select_for_request(
+        &self,
+        protocol: Protocol,
+        model: &str,
+        excluded: &HashSet<String>,
+        allow_bridge: bool,
+        min_tier: u32,
+    ) -> Option<Attempt<'_>> {
+        self.select_with_options(
+            protocol,
+            model,
+            excluded,
+            allow_bridge,
+            min_tier.max(1),
+            Instant::now(),
+        )
+    }
+
+    /// Returns whether this router can resolve a bridged OpenAI provider for an Anthropic request
+    /// when no native Anthropic provider is available (used for count_tokens estimation).
+    pub fn has_anthropic_bridge_only(&self, model: &str) -> bool {
+        if self.routes.is_empty() {
+            let has_anthropic = self
+                .providers
+                .iter()
+                .any(|p| p.protocol == Protocol::Anthropic);
+            let has_openai = self
+                .providers
+                .iter()
+                .any(|p| p.protocol == Protocol::OpenAi);
+            return !has_anthropic && has_openai;
+        }
+        let native = self.routes.iter().any(|entry| {
+            entry.protocols.contains(&Protocol::Anthropic) && entry.route.matches(model)
+        });
+        let bridged = self
+            .routes
+            .iter()
+            .any(|entry| entry.protocols.contains(&Protocol::OpenAi) && entry.route.matches(model));
+        !native && bridged
+    }
+
+    #[cfg(test)]
     fn select_at(
         &self,
         protocol: Protocol,
@@ -251,16 +295,48 @@ impl Router {
         excluded: &HashSet<String>,
         now: Instant,
     ) -> Option<Attempt<'_>> {
-        // With explicit rules, only the first model-and-protocol match is eligible.
+        self.select_with_options(protocol, model, excluded, false, 1, now)
+    }
+
+    fn select_with_options(
+        &self,
+        protocol: Protocol,
+        model: &str,
+        excluded: &HashSet<String>,
+        allow_bridge: bool,
+        min_tier: u32,
+        now: Instant,
+    ) -> Option<Attempt<'_>> {
+        let bridge_enabled = allow_bridge && protocol == Protocol::Anthropic;
+        // With explicit rules, prefer the first matching route with native protocol;
+        // when bridging Anthropic -> OpenAI, allow mixed-protocol routes or OpenAI-only routes.
         let pool_index = if self.routes.is_empty() {
             0
         } else {
-            self.routes.iter().position(|entry| {
-                entry.protocols.contains(&protocol) && entry.route.matches(model)
-            })?
+            self.routes
+                .iter()
+                .position(|entry| entry.protocols.contains(&protocol) && entry.route.matches(model))
+                .or_else(|| {
+                    bridge_enabled.then(|| {
+                        self.routes.iter().position(|entry| {
+                            entry.protocols.contains(&Protocol::OpenAi)
+                                && entry.route.matches(model)
+                        })
+                    })?
+                })?
         };
 
-        self.select_pool(pool_index, protocol, excluded, now)
+        let implicit = self.routes.is_empty();
+        self.select_pool(
+            pool_index,
+            protocol,
+            model,
+            excluded,
+            bridge_enabled,
+            implicit,
+            min_tier,
+            now,
+        )
     }
 
     pub fn select_listing(&self, excluded: &HashSet<String>) -> Option<Attempt<'_>> {
@@ -284,7 +360,16 @@ impl Router {
         protocol: Protocol,
         excluded: &HashSet<String>,
     ) -> Option<Attempt<'_>> {
-        self.select_pool(self.discovery_pool, protocol, excluded, Instant::now())
+        self.select_pool(
+            self.discovery_pool,
+            protocol,
+            "",
+            excluded,
+            false,
+            false,
+            1,
+            Instant::now(),
+        )
     }
 
     pub fn health_snapshot(&self) -> Vec<(String, &'static str)> {
@@ -304,34 +389,66 @@ impl Router {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_pool(
         &self,
         pool_index: usize,
         protocol: Protocol,
+        model: &str,
         excluded: &HashSet<String>,
+        bridge_enabled: bool,
+        implicit: bool,
+        min_tier: u32,
         now: Instant,
     ) -> Option<Attempt<'_>> {
         let mut state = self.state.lock();
         let RoutingState { providers, pools } = &mut *state;
         let pool = &mut pools[pool_index];
+
+        let min_native_tier = if bridge_enabled && implicit {
+            pool.iter()
+                .map(|entry| &self.providers[entry.index])
+                .filter(|p| p.protocol == Protocol::Anthropic)
+                .map(|p| p.tier)
+                .min()
+        } else {
+            None
+        };
+
         let mut best: Option<usize> = None;
         let mut best_weight = i64::MIN;
-        let mut tier = None;
+        let mut chosen_rank: Option<(u32, bool)> = None;
         let mut total_weight = 0;
 
         for (slot, weighted) in pool.iter_mut().enumerate() {
             let provider = &self.providers[weighted.index];
-            if tier.is_some_and(|tier| provider.tier > tier) {
+            if provider.tier < min_tier {
+                continue;
+            }
+            let is_bridged = provider.protocol != protocol;
+            if is_bridged {
+                if !bridge_enabled || provider.protocol != Protocol::OpenAi {
+                    continue;
+                }
+                if implicit
+                    && let Some(native_tier) = min_native_tier
+                    && provider.tier <= native_tier
+                    && min_tier == 1
+                    && !provider.model_map.contains_key(model)
+                {
+                    continue;
+                }
+            }
+            let rank = (provider.tier, is_bridged);
+            if chosen_rank.is_some_and(|best_rank| rank > best_rank) {
                 break;
             }
-            if provider.protocol != protocol
-                || excluded.contains(&provider.name)
-                || !providers[weighted.index].state.available(now)
+            if excluded.contains(&provider.name) || !providers[weighted.index].state.available(now)
             {
                 continue;
             }
 
-            tier = Some(provider.tier);
+            chosen_rank = Some(rank);
             let weight = i64::from(provider.weight);
             weighted.current_weight += weight;
             total_weight += weight;
@@ -578,5 +695,44 @@ routes:
         )
         .unwrap();
         Router::new(&config)
+    }
+
+    #[test]
+    fn bridges_anthropic_to_openai_fallback_and_respects_min_tier() {
+        let config = Config::from_yaml(
+            "
+providers:
+  - { name: claude-main, protocol: anthropic, base_url: 'http://localhost:8001', tier: 1 }
+  - { name: deepseek-fallback, protocol: openai, base_url: 'http://localhost:8002', tier: 2 }
+routes:
+  - { match_model: 'claude-*', providers: [claude-main, deepseek-fallback] }
+",
+        )
+        .unwrap();
+        let router = Router::new(&config);
+        let excluded = HashSet::new();
+
+        // Normal tier 1 selects native Anthropic
+        let first = router
+            .select_for_request(Protocol::Anthropic, "claude-sonnet-4-6", &excluded, true, 1)
+            .unwrap();
+        assert_eq!(first.provider().name, "claude-main");
+        first.finish(Outcome::RateLimited(Some(Duration::from_secs(60))));
+
+        // After 429 cooldown, automatically bridges to tier 2 OpenAI provider
+        let fallback = router
+            .select_for_request(Protocol::Anthropic, "claude-sonnet-4-6", &excluded, true, 1)
+            .unwrap();
+        assert_eq!(fallback.provider().name, "deepseek-fallback");
+        assert_eq!(fallback.provider().protocol, Protocol::OpenAi);
+        fallback.finish(Outcome::Success);
+
+        // Budget fallback_min_tier = 2 skips healthy tier 1
+        let router2 = Router::new(&config);
+        let downgraded = router2
+            .select_for_request(Protocol::Anthropic, "claude-sonnet-4-6", &excluded, true, 2)
+            .unwrap();
+        assert_eq!(downgraded.provider().name, "deepseek-fallback");
+        downgraded.finish(Outcome::Success);
     }
 }

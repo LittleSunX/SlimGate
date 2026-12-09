@@ -17,6 +17,63 @@ pub struct Config {
     pub routes: Vec<Route>,
     pub compression: Compression,
     pub storage: Storage,
+    pub budget: Budget,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetAction {
+    #[default]
+    Warn,
+    FallbackTier,
+    Block,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Budget {
+    pub daily_usd: Option<f64>,
+    pub session_usd: Option<f64>,
+    pub action: BudgetAction,
+    pub fallback_min_tier: u32,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            daily_usd: None,
+            session_usd: None,
+            action: BudgetAction::Warn,
+            fallback_min_tier: 2,
+        }
+    }
+}
+
+impl Budget {
+    fn validate(&self) -> Result<(), ConfigError> {
+        for (name, value) in [
+            ("budget.daily_usd", self.daily_usd),
+            ("budget.session_usd", self.session_usd),
+        ] {
+            if let Some(limit) = value
+                && (!limit.is_finite() || limit <= 0.0)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "{name} must be a positive finite USD amount"
+                )));
+            }
+        }
+        if self.fallback_min_tier == 0 {
+            return Err(ConfigError::Invalid(
+                "budget.fallback_min_tier must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.daily_usd.is_some() || self.session_usd.is_some()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -309,6 +366,7 @@ impl Config {
             }
         }
         raw.storage.validate()?;
+        raw.budget.validate()?;
 
         Ok(Self {
             server,
@@ -316,6 +374,7 @@ impl Config {
             routes,
             compression: raw.compression,
             storage: raw.storage,
+            budget: raw.budget,
         })
     }
 }
@@ -329,6 +388,8 @@ struct RawConfig {
     compression: Compression,
     #[serde(default)]
     storage: Storage,
+    #[serde(default)]
+    budget: Budget,
     providers: Vec<RawProvider>,
     #[serde(default)]
     routes: Vec<RawRoute>,
@@ -590,6 +651,26 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("compression.structured_min_chars")
+        );
+        let budgeted = Config::from_yaml(&format!(
+            "{yaml}budget: {{daily_usd: 15.0, session_usd: 2.5, action: fallback_tier, fallback_min_tier: 2}}\n"
+        ))
+        .unwrap();
+        assert_eq!(budgeted.budget.daily_usd, Some(15.0));
+        assert_eq!(budgeted.budget.session_usd, Some(2.5));
+        assert_eq!(budgeted.budget.action, BudgetAction::FallbackTier);
+        assert_eq!(budgeted.budget.fallback_min_tier, 2);
+        assert!(
+            Config::from_yaml(&format!("{yaml}budget: {{daily_usd: 0}}\n"))
+                .unwrap_err()
+                .to_string()
+                .contains("budget.daily_usd")
+        );
+        assert!(
+            Config::from_yaml(&format!("{yaml}budget: {{fallback_min_tier: 0}}\n"))
+                .unwrap_err()
+                .to_string()
+                .contains("budget.fallback_min_tier")
         );
     }
 

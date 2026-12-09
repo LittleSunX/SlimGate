@@ -1,3 +1,5 @@
+pub(crate) mod translate;
+
 use serde_json::{Error, Value};
 
 use crate::config::Protocol;
@@ -64,6 +66,10 @@ impl RequestBody {
     pub(crate) fn with_model(&mut self, model: &str) -> Result<Vec<u8>, Error> {
         self.0["model"] = Value::String(model.to_owned());
         self.serialize()
+    }
+
+    pub(crate) fn value(&self) -> &Value {
+        &self.0
     }
 
     pub(crate) fn value_mut(&mut self) -> &mut Value {

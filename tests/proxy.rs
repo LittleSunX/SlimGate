@@ -751,3 +751,335 @@ async fn openai_preserves_json_and_non_retryable_errors() -> anyhow::Result<()> 
     assert_eq!(backup_calls.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn anthropic_messages_bridges_to_openai_on_429_and_direct_stream() -> anyhow::Result<()> {
+    use axum::response::IntoResponse;
+
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let primary = serve(Router::new().route(
+        "/v1/messages",
+        post({
+            let primary_calls = primary_calls.clone();
+            move || async move {
+                primary_calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "60"), ("content-type", "application/json")],
+                    r#"{"type":"error","error":{"type":"rate_limit_error","message":"busy"}}"#,
+                )
+            }
+        }),
+    ))
+    .await;
+
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let openai_fallback = serve(Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let captured = captured.clone();
+            move |request: Request| async move {
+                let (parts, body) = request.into_parts();
+                assert_eq!(parts.headers["authorization"], "Bearer backup-openai-key");
+                assert!(!parts.headers.contains_key("anthropic-version"));
+                let bytes = to_bytes(body, 64 * 1024).await.unwrap();
+                let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let is_stream = parsed["stream"].as_bool().unwrap_or(false);
+                captured.lock().await.push(parsed);
+                if is_stream {
+                    let payload = concat!(
+                        "data: {\"id\":\"chatcmpl-bridge-1\",\"choices\":[{\"delta\":{\"content\":\"Bridged \"}}]}\n\n",
+                        "data: {\"id\":\"chatcmpl-bridge-1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_42\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: {\"id\":\"chatcmpl-bridge-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":25,\"prompt_cache_hit_tokens\":200}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    sse(payload)
+                } else {
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        serde_json::json!({
+                            "id": "chatcmpl-sync-1",
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": { "role": "assistant", "content": "Sync OK" }
+                            }],
+                            "usage": { "prompt_tokens": 120, "completion_tokens": 10 }
+                        })
+                        .to_string(),
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let yaml = format!(
+        "
+providers:
+  - name: anthropic-main
+    protocol: anthropic
+    base_url: '{}'
+    api_key: 'main-key'
+    tier: 1
+  - name: deepseek-fallback
+    protocol: openai
+    base_url: '{}'
+    api_key: 'backup-openai-key'
+    tier: 2
+    model_map:
+      claude-sonnet-4-6: deepseek-v4-pro
+    pricing:
+      deepseek-v4-pro: {{ input: 1.32, cached_input: 0.044, output: 3.96 }}
+routes:
+  - match_model: 'claude-*'
+    providers: [anthropic-main, deepseek-fallback]
+",
+        primary.url(""),
+        openai_fallback.url("")
+    );
+
+    let data = tempfile::tempdir()?;
+    let db_path = data.path().join("telemetry.sqlite3");
+    let (telemetry, writer) = slim::telemetry::Telemetry::start(&db_path)?;
+    let runtime = slim::proxy::Runtime::new(
+        Config::from_yaml(&yaml)?,
+        data.path().to_owned(),
+        Some(telemetry.clone()),
+        Some("bridge-session".into()),
+    )?;
+    let proxy = serve(runtime.app()).await;
+
+    // 1) Streaming Anthropic request hits 429 on Tier 1 and seamlessly bridges to Tier 2 OpenAI SSE.
+    let stream_req = serde_json::json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 256,
+        "stream": true,
+        "system": "Be concise",
+        "tools": [{
+            "name": "Read",
+            "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}
+        }],
+        "messages": [{"role": "user", "content": "Inspect a.rs"}]
+    });
+    let resp = client()
+        .post(proxy.url("/v1/messages"))
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .header("x-api-key", "client-claude-key")
+        .body(stream_req.to_string())
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_text = resp.text().await?;
+    assert!(body_text.contains("event: message_start"), "{body_text}");
+    assert!(body_text.contains("\"text\":\"Bridged \""), "{body_text}");
+    assert!(body_text.contains("\"type\":\"tool_use\""), "{body_text}");
+    assert!(
+        body_text.contains("\"stop_reason\":\"tool_use\""),
+        "{body_text}"
+    );
+    assert!(body_text.contains("event: message_stop"), "{body_text}");
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+
+    // 2) Non-streaming request while Tier 1 is cooling down goes straight to Tier 2 OpenAI JSON.
+    let sync_req = serde_json::json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 128,
+        "stream": false,
+        "messages": [{"role": "user", "content": "Say hi"}]
+    });
+    let resp = client()
+        .post(proxy.url("/v1/messages"))
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .body(sync_req.to_string())
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sync_json: serde_json::Value = serde_json::from_slice(&resp.bytes().await?)?;
+    assert_eq!(sync_json["type"], "message");
+    assert_eq!(sync_json["model"], "claude-sonnet-4-6");
+    assert_eq!(sync_json["content"][0]["text"], "Sync OK");
+    assert_eq!(sync_json["stop_reason"], "end_turn");
+
+    // Verify mapped model and stream_options reached OpenAI upstream.
+    let sent = captured.lock().await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["model"], "deepseek-v4-pro");
+    assert_eq!(sent[0]["stream_options"]["include_usage"], true);
+
+    // Verify SpendTracker recorded real OpenAI cost from bridged requests.
+    assert!(telemetry.daily_spend_usd() > 0.0);
+    assert!(telemetry.session_spend_usd("bridge-session") > 0.0);
+
+    telemetry.shutdown().await;
+    tokio::task::spawn_blocking(move || writer.join().unwrap()).await?;
+
+    // 3) OpenAI-only proxy handles /v1/messages/count_tokens locally without 503.
+    let openai_only_yaml = format!(
+        "providers: [{{ name: ds, protocol: openai, base_url: '{}', api_key: 'backup-openai-key' }}]",
+        openai_fallback.url("")
+    );
+    let openai_only_proxy = serve(slim::proxy::app(Config::from_yaml(&openai_only_yaml)?)?).await;
+    let count_resp = client()
+        .post(openai_only_proxy.url("/v1/messages/count_tokens"))
+        .header("content-type", "application/json")
+        .body(sync_req.to_string())
+        .send()
+        .await?;
+    assert_eq!(count_resp.status(), StatusCode::OK);
+    let count_json: serde_json::Value = serde_json::from_slice(&count_resp.bytes().await?)?;
+    assert!(count_json["input_tokens"].as_u64().unwrap() > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn budget_guardrails_support_warn_fallback_tier_and_block() -> anyhow::Result<()> {
+    let tier1_calls = Arc::new(AtomicUsize::new(0));
+    let tier2_calls = Arc::new(AtomicUsize::new(0));
+
+    let tier1 = serve(Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let tier1_calls = tier1_calls.clone();
+            move || async move {
+                tier1_calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    serde_json::json!({
+                        "id": "chatcmpl-t1",
+                        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "from-tier1"}}],
+                        "usage": {"prompt_tokens": 100_000, "completion_tokens": 10_000}
+                    })
+                    .to_string(),
+                )
+            }
+        }),
+    ))
+    .await;
+
+    let tier2 = serve(Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let tier2_calls = tier2_calls.clone();
+            move || async move {
+                tier2_calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    serde_json::json!({
+                        "id": "chatcmpl-t2",
+                        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "from-tier2"}}],
+                        "usage": {"prompt_tokens": 1000, "completion_tokens": 100}
+                    })
+                    .to_string(),
+                )
+            }
+        }),
+    ))
+    .await;
+
+    let make_config = |budget_yaml: &str| -> anyhow::Result<Config> {
+        Ok(Config::from_yaml(&format!(
+            "
+providers:
+  - name: main
+    protocol: openai
+    base_url: '{}'
+    tier: 1
+    pricing:
+      gpt-test: {{ input: 10.0, cached_input: 1.0, output: 20.0 }}
+  - name: cheap
+    protocol: openai
+    base_url: '{}'
+    tier: 2
+    pricing:
+      gpt-test: {{ input: 0.2, cached_input: 0.02, output: 0.5 }}
+budget:
+  {budget_yaml}
+",
+            tier1.url(""),
+            tier2.url("")
+        ))?)
+    };
+
+    // 1) fallback_tier: first call spends $1.20 on tier 1 (> $0.50 daily limit), second call routes to tier 2!
+    let data = tempfile::tempdir()?;
+    let (telemetry, writer) =
+        slim::telemetry::Telemetry::start(&data.path().join("telemetry.sqlite3"))?;
+    let runtime = slim::proxy::Runtime::new(
+        make_config("daily_usd: 0.50\n  action: fallback_tier\n  fallback_min_tier: 2")?,
+        data.path().to_owned(),
+        Some(telemetry.clone()),
+        None,
+    )?;
+    let proxy = serve(runtime.app()).await;
+    let payload =
+        serde_json::json!({"model": "gpt-test", "stream": false, "messages": []}).to_string();
+
+    let r1 = client()
+        .post(proxy.url("/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .header("x-session-id", "s1")
+        .body(payload.clone())
+        .send()
+        .await?;
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert!(r1.text().await?.contains("from-tier1"));
+    assert_eq!(tier1_calls.load(Ordering::SeqCst), 1);
+
+    let r2 = client()
+        .post(proxy.url("/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .header("x-session-id", "s1")
+        .body(payload.clone())
+        .send()
+        .await?;
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r2.headers()["x-slim-budget-action"], "fallback_tier");
+    assert!(r2.text().await?.contains("from-tier2"));
+    assert_eq!(tier2_calls.load(Ordering::SeqCst), 1);
+
+    // 2) Hot-reload to action: block with session_usd: 0.50 -> session s1 is blocked (429), session s2 passes!
+    runtime.reload(make_config("session_usd: 0.50\n  action: block")?);
+    let blocked = client()
+        .post(proxy.url("/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .header("x-session-id", "s1")
+        .body(payload.clone())
+        .send()
+        .await?;
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(blocked.headers()["x-slim-budget-action"], "block");
+    assert_eq!(tier1_calls.load(Ordering::SeqCst), 1);
+
+    let other_session = client()
+        .post(proxy.url("/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .header("x-session-id", "s2")
+        .body(payload.clone())
+        .send()
+        .await?;
+    assert_eq!(other_session.status(), StatusCode::OK);
+    assert_eq!(tier1_calls.load(Ordering::SeqCst), 2);
+
+    // 3) Hot-reload to action: warn -> session s1 proceeds with warning header!
+    runtime.reload(make_config("session_usd: 0.50\n  action: warn")?);
+    let warned = client()
+        .post(proxy.url("/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .header("x-session-id", "s1")
+        .body(payload)
+        .send()
+        .await?;
+    assert_eq!(warned.status(), StatusCode::OK);
+    assert_eq!(warned.headers()["x-slim-budget-action"], "warn");
+    assert!(warned.headers().contains_key("x-slim-budget-status"));
+
+    telemetry.shutdown().await;
+    tokio::task::spawn_blocking(move || writer.join().unwrap()).await?;
+    Ok(())
+}

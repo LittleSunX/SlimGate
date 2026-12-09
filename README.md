@@ -163,7 +163,7 @@ slim top --session <SESSION_ID>
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `slim init [--protocol anthropic\|openai\|both] [--force]` | 生成初始配置（自动只读识别现有上游与常见定价，交互模式可选开启 Shell 集成） |
+| `slim init [--protocol anthropic\|openai\|both] [--preset <PLATFORM>] [--force]` | 生成初始配置（支持自动只读识别本机上游，或通过 `--preset` 一键生成 `anthropic` / `openai` / `deepseek` / `openrouter` / `glm` / `kimi` / `qwen` / `minimax` 预设，交互模式可选开启 Shell 集成） |
 | `slim start [-b\|--background]` | 前台或后台启动本地代理服务 |
 | `slim status` | 查看后台代理运行状态与今日简要统计 |
 | `slim stop` | 一键停止正在后台运行的代理 |
@@ -279,9 +279,14 @@ routes:
     providers: [anthropic-main, openrouter-backup]
 ```
 
-### 路由、鉴权与容错机制
+### 路由、跨协议转发、预算护栏与容错机制
 
-- **路由匹配与调度**：按 `routes` 声明顺序匹配 `match_model`（支持 `*` 通配符），先选出与当前请求协议一致的上游，再按 `tier` 从小到大分层、同层内按 `weight` 做平滑加权轮询（SWRR）。省略 `routes` 时，所有同协议上游自动参与调度。
+- **路由匹配与调度**：按 `routes` 声明顺序匹配 `match_model`（支持 `*` 通配符），先选出同协议匹配的上游，再按 `tier` 从小到大分层、同层内按 `weight` 做平滑加权轮询（SWRR）。省略 `routes` 时，所有兼容上游自动参与调度。
+- **Anthropic → OpenAI 跨协议透明转换**：针对 `POST /v1/messages`，可将 `protocol: openai` 上游直接写入 `claude-*` 路由作为主渠道或 Tier 2 `429` 兜底（也可在未配 Anthropic 上游时自动桥接）。Slim 会在压缩工具输出后将请求（含 `system`、`tools`、`tool_use`、`tool_result` 与图片块）转换为 OpenAI Chat Completions，并将流式 SSE / 非流式响应与工具调用实时转回标准 Anthropic 事件流；纯 OpenAI 上游时 `/v1/messages/count_tokens` 会自动在本地估算返回。
+- **预算护栏与自动降级**：支持在配置中设置 `budget.daily_usd`（本地自然日累计上限）与 `budget.session_usd`（单会话累计上限），支持三种策略：
+  - `warn`（默认）：超限后记录警告日志并在响应头附加 `x-slim-budget-action: warn` 与 `x-slim-budget-status`；
+  - `fallback_tier`：超限后自动跳过低 Tier 主渠道，仅路由至 `tier >= budget.fallback_min_tier`（默认 `2`）的性价比备用渠道；
+  - `block`：超限后直接返回 `429`，立即阻断后续请求消耗。
 - **模型名映射与路径拼接**：`model_map` 可在转发前重写上游模型名；`base_url` 已包含版本路径段（如 `/v1beta/openai`、`/api/paas/v4`）时直接追加接口路径，也可通过 `append_v1: true/false` 显式控制是否补 `/v1`。
 - **凭据隔离**：每个上游支持通过 `api_key: '${ENV_VAR}'` 绑定独立密钥；设置 `forward_client_auth: true` 时透传客户端的 `Authorization` 与 `x-api-key` 请求头。
 - **首包前故障切换与熔断**：
@@ -316,7 +321,7 @@ slim --config config.deepseek.yaml start
 
 - **快捷键**：按 `L` 实时切换简体中文 / 英文，按 `Q` 或 `Ctrl+C` 退出。
 - **会话追踪**：`slim wrap` 会自动绑定会话 ID；直连 `slim start` 的客户端可通过 `x-session-id` 请求头归类会话。
-- **费用估算**：优先使用上游配置中的 `providers[].pricing`（`input`、`cached_input`、`output`，单位：美元 / 百万文本 Token），官方上游自动回退到内置公开费率表。缺少 usage 或定价信息时显示 `—`。OpenAI Chat Completions 流式场景需客户端在请求中开启 `stream_options.include_usage` 以获取用量。
+- **费用估算**：优先使用上游配置中的 `providers[].pricing`（`input`、`cached_input`、`output`，单位：美元 / 百万文本 Token）；未显式配置时自动按内置公开费率表匹配 Anthropic、OpenAI、DeepSeek、OpenRouter（自动解析 `vendor/model`）、智谱 GLM、Moonshot Kimi、通义千问 Qwen 与 MiniMax 常见模型。缺少 usage 或未知中转且未配定价时显示 `—`。OpenAI Chat Completions 流式场景需客户端开启 `stream_options.include_usage`（跨协议桥接模式会自动补全）。
 
 ---
 

@@ -9,7 +9,6 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
-use reqwest::Url;
 use slim::{
     compress::{
         CompressionDebugReport, RULE_NAMES, RequestDebugReport, ToolCallContext, inspect_request,
@@ -17,7 +16,10 @@ use slim::{
     },
     config::{Compression, Config, Protocol},
     locale::Language,
-    telemetry::stats::{StatsScope, format_stats_report, read_stats},
+    telemetry::{
+        pricing::{PlatformPreset, preset_by_id, preset_for_url},
+        stats::{StatsScope, format_stats_report, read_stats},
+    },
     tui,
 };
 use tracing_subscriber::EnvFilter;
@@ -54,6 +56,10 @@ enum Command {
         /// Select upstream protocols without an interactive prompt
         #[arg(long, value_enum)]
         protocol: Option<InitProtocol>,
+
+        /// Generate configuration from a built-in cloud platform preset
+        #[arg(long, value_enum)]
+        preset: Option<InitPreset>,
 
         /// Overwrite an existing configuration file
         #[arg(long)]
@@ -188,6 +194,34 @@ enum InitProtocol {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum InitPreset {
+    Anthropic,
+    Openai,
+    Deepseek,
+    Openrouter,
+    Glm,
+    Kimi,
+    Qwen,
+    Minimax,
+}
+
+impl InitPreset {
+    fn preset(self) -> &'static PlatformPreset {
+        let id = match self {
+            Self::Anthropic => "anthropic",
+            Self::Openai => "openai",
+            Self::Deepseek => "deepseek",
+            Self::Openrouter => "openrouter",
+            Self::Glm => "glm",
+            Self::Kimi => "kimi",
+            Self::Qwen => "qwen",
+            Self::Minimax => "minimax",
+        };
+        preset_by_id(id).expect("all InitPreset variants exist in PLATFORM_PRESETS")
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum CompressProtocol {
     Anthropic,
     Openai,
@@ -260,6 +294,7 @@ fn chinese_help(command: clap::Command) -> clap::Command {
             chinese_help_flag(command)
                 .about("生成初始配置（自动识别本机上游，可选开启终端一键接管）")
                 .mut_arg("protocol", |arg| arg.help("直接选择上游协议"))
+                .mut_arg("preset", |arg| arg.help("按内置平台预设生成配置（deepseek / openrouter / glm / kimi / qwen / minimax 等）"))
                 .mut_arg("force", |arg| arg.help("覆盖已有配置文件"))
         })
         .mut_subcommand("start", |command| {
@@ -355,7 +390,11 @@ async fn run(cli: Cli, language: Language) -> Result<()> {
     let explicit_config = cli.config.is_some();
     let path = cli.config.unwrap_or_else(|| data_dir.join("config.yaml"));
     match cli.command {
-        Command::Init { protocol, force } => init(&path, protocol, force, language),
+        Command::Init {
+            protocol,
+            preset,
+            force,
+        } => init(&path, protocol, preset, force, language),
         Command::Start {
             background: true, ..
         } => service::background(&path, &data_dir, language).await,
@@ -888,69 +927,77 @@ fn format_request_summary_line(report: &RequestDebugReport, language: Language) 
 fn init(
     path: &Path,
     protocol: Option<InitProtocol>,
+    preset: Option<InitPreset>,
     force: bool,
     language: Language,
 ) -> Result<()> {
-    let interactive = io::stdin().is_terminal() && protocol.is_none();
-    let mut detected = agents::discover_upstreams();
+    let interactive = io::stdin().is_terminal() && protocol.is_none() && preset.is_none();
 
-    if interactive {
-        if let Some(source) = &detected.anthropic_source {
-            match language {
-                Language::English => println!(
-                    "Detected Anthropic upstream {} from {} (read-only; original file untouched).",
-                    detected.anthropic_url, source
-                ),
-                Language::SimplifiedChinese => println!(
-                    "检测到现有 Anthropic 上游：{}（来源：{}，仅只读识别，不修改原文件）",
-                    detected.anthropic_url, source
-                ),
+    let yaml = if let Some(selected_preset) = preset {
+        let info = selected_preset.preset();
+        let has_key = env::var(info.api_key_env).is_ok_and(|v| !v.trim().is_empty());
+        render_preset_config(info, protocol, has_key)
+    } else {
+        let mut detected = agents::discover_upstreams();
+
+        if interactive {
+            if let Some(source) = &detected.anthropic_source {
+                match language {
+                    Language::English => println!(
+                        "Detected Anthropic upstream {} from {} (read-only; original file untouched).",
+                        detected.anthropic_url, source
+                    ),
+                    Language::SimplifiedChinese => println!(
+                        "检测到现有 Anthropic 上游：{}（来源：{}，仅只读识别，不修改原文件）",
+                        detected.anthropic_url, source
+                    ),
+                }
+                if !prompt_yes_no(
+                    language.text("Use this upstream in Slim?", "直接在 Slim 中使用该上游？"),
+                    true,
+                    language,
+                )? {
+                    detected.anthropic_url = OFFICIAL_ANTHROPIC_URL.into();
+                    detected.anthropic_source = None;
+                }
             }
-            if !prompt_yes_no(
-                language.text("Use this upstream in Slim?", "直接在 Slim 中使用该上游？"),
-                true,
-                language,
-            )? {
-                detected.anthropic_url = OFFICIAL_ANTHROPIC_URL.into();
-                detected.anthropic_source = None;
+            if let Some(source) = &detected.openai_source {
+                match language {
+                    Language::English => println!(
+                        "Detected OpenAI upstream {} from {}.",
+                        detected.openai_url, source
+                    ),
+                    Language::SimplifiedChinese => println!(
+                        "检测到现有 OpenAI 上游：{}（来源：{}）",
+                        detected.openai_url, source
+                    ),
+                }
+                if !prompt_yes_no(
+                    language.text("Use this upstream in Slim?", "直接在 Slim 中使用该上游？"),
+                    true,
+                    language,
+                )? {
+                    detected.openai_url = OFFICIAL_OPENAI_URL.into();
+                    detected.openai_source = None;
+                }
             }
         }
-        if let Some(source) = &detected.openai_source {
-            match language {
-                Language::English => println!(
-                    "Detected OpenAI upstream {} from {}.",
-                    detected.openai_url, source
-                ),
-                Language::SimplifiedChinese => println!(
-                    "检测到现有 OpenAI 上游：{}（来源：{}）",
-                    detected.openai_url, source
-                ),
-            }
-            if !prompt_yes_no(
-                language.text("Use this upstream in Slim?", "直接在 Slim 中使用该上游？"),
-                true,
-                language,
-            )? {
-                detected.openai_url = OFFICIAL_OPENAI_URL.into();
-                detected.openai_source = None;
-            }
-        }
-    }
 
-    let has_anthropic = detected.has_anthropic_key || detected.anthropic_source.is_some();
-    let has_openai = detected.has_openai_key || detected.openai_source.is_some();
-    let default = match (has_anthropic, has_openai) {
-        (true, true) => InitProtocol::Both,
-        (false, true) => InitProtocol::Openai,
-        _ => InitProtocol::Anthropic,
-    };
-    let protocol = match protocol {
-        Some(protocol) => protocol,
-        None if io::stdin().is_terminal() => prompt_protocol(default, language)?,
-        None => default,
-    };
+        let has_anthropic = detected.has_anthropic_key || detected.anthropic_source.is_some();
+        let has_openai = detected.has_openai_key || detected.openai_source.is_some();
+        let default = match (has_anthropic, has_openai) {
+            (true, true) => InitProtocol::Both,
+            (false, true) => InitProtocol::Openai,
+            _ => InitProtocol::Anthropic,
+        };
+        let protocol = match protocol {
+            Some(protocol) => protocol,
+            None if io::stdin().is_terminal() => prompt_protocol(default, language)?,
+            None => default,
+        };
 
-    let yaml = render_starter_config(protocol, &detected);
+        render_starter_config(protocol, &detected)
+    };
 
     if let Some(parent) = path
         .parent()
@@ -1060,17 +1107,92 @@ fn render_starter_config(protocol: InitProtocol, detected: &DiscoveredUpstreams)
     yaml
 }
 
-fn append_builtin_pricing(yaml: &mut String, base_url: &str) {
-    let Ok(url) = Url::parse(base_url) else {
-        return;
+fn render_preset_config(
+    preset: &PlatformPreset,
+    protocol: Option<InitProtocol>,
+    has_env_key: bool,
+) -> String {
+    let resolved = protocol.unwrap_or(match (preset.anthropic_base_url, preset.openai_base_url) {
+        (Some(_), Some(_)) => InitProtocol::Both,
+        (Some(_), None) => InitProtocol::Anthropic,
+        (None, Some(_)) => InitProtocol::Openai,
+        (None, None) => InitProtocol::Openai,
+    });
+    let mut yaml = format!(
+        "# Slim preset: {} (env: {})\nserver:\n  listen: 127.0.0.1:8787\n  first_byte_timeout: 15s\n\nproviders:\n",
+        preset.display_name, preset.api_key_env
+    );
+    let auth_line = if has_env_key {
+        format!("    api_key: '${{{}}}'\n", preset.api_key_env)
+    } else {
+        format!(
+            "    forward_client_auth: true\n    # api_key: '${{{}}}'\n",
+            preset.api_key_env
+        )
     };
-    if url
-        .host_str()
-        .is_some_and(|host| host.eq_ignore_ascii_case("api.deepseek.com"))
+    let include_anthropic = matches!(resolved, InitProtocol::Anthropic | InitProtocol::Both)
+        && preset.anthropic_base_url.is_some();
+    let include_openai = matches!(resolved, InitProtocol::Openai | InitProtocol::Both)
+        && preset.openai_base_url.is_some();
+
+    if include_anthropic && let Some(url) = preset.anthropic_base_url {
+        let name = if include_openai {
+            format!("{}-anthropic", preset.id)
+        } else {
+            preset.id.to_owned()
+        };
+        yaml.push_str(&format!(
+            "  - name: {name}\n    protocol: anthropic\n    base_url: {url}\n{auth_line}"
+        ));
+        append_starter_prices(&mut yaml, preset);
+    }
+    if include_openai && let Some(url) = preset.openai_base_url {
+        let name = if include_anthropic {
+            format!("{}-openai", preset.id)
+        } else {
+            preset.id.to_owned()
+        };
+        yaml.push_str(&format!(
+            "  - name: {name}\n    protocol: openai\n    base_url: {url}\n{auth_line}"
+        ));
+        append_starter_prices(&mut yaml, preset);
+    }
+    // If user requested --protocol anthropic on an OpenAI-only preset (or vice versa),
+    // fall back to the available endpoint so Slim can bridge Anthropic -> OpenAI transparently.
+    if !include_anthropic
+        && !include_openai
+        && let Some(url) = preset.openai_base_url.or(preset.anthropic_base_url)
     {
-        yaml.push_str(
-            "    pricing:\n      deepseek-flash: {input: 0.30, cached_input: 0.006, output: 1.20}\n      deepseek-v4-pro: {input: 1.32, cached_input: 0.044, output: 3.96}\n",
-        );
+        let proto = if preset.openai_base_url.is_some() {
+            "openai"
+        } else {
+            "anthropic"
+        };
+        yaml.push_str(&format!(
+            "  - name: {}\n    protocol: {proto}\n    base_url: {url}\n{auth_line}",
+            preset.id
+        ));
+        append_starter_prices(&mut yaml, preset);
+    }
+    yaml
+}
+
+fn append_builtin_pricing(yaml: &mut String, base_url: &str) {
+    if let Some(preset) = preset_for_url(base_url) {
+        append_starter_prices(yaml, preset);
+    }
+}
+
+fn append_starter_prices(yaml: &mut String, preset: &PlatformPreset) {
+    if preset.starter_prices.is_empty() {
+        return;
+    }
+    yaml.push_str("    pricing:\n");
+    for price in preset.starter_prices {
+        yaml.push_str(&format!(
+            "      {}: {{input: {}, cached_input: {}, output: {}}}\n",
+            price.model, price.input, price.cached_input, price.output
+        ));
     }
 }
 
@@ -1149,6 +1271,23 @@ mod tests {
         assert!(config.providers[1].forward_client_auth);
         assert!(config.providers[0].pricing.contains_key("deepseek-v4-pro"));
         assert!(config.providers[1].pricing.contains_key("deepseek-flash"));
+        Ok(())
+    }
+
+    #[test]
+    fn all_builtin_platform_presets_render_valid_configs() -> Result<()> {
+        for preset in slim::telemetry::pricing::PLATFORM_PRESETS {
+            let yaml = render_preset_config(preset, None, false);
+            let config = Config::from_yaml(&yaml)?;
+            assert!(!config.providers.is_empty(), "{}", preset.id);
+            for provider in &config.providers {
+                assert!(provider.forward_client_auth, "{}", preset.id);
+            }
+        }
+        let glm_yaml = render_preset_config(preset_by_id("glm").unwrap(), None, false);
+        let glm_config = Config::from_yaml(&glm_yaml)?;
+        assert_eq!(glm_config.providers.len(), 2);
+        assert!(glm_config.providers[0].pricing.contains_key("glm-4.7"));
         Ok(())
     }
 }

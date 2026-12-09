@@ -1,10 +1,208 @@
+use reqwest::Url;
+
 use crate::config::Protocol;
 
 use super::{RequestMetrics, Usage, estimated_tokens_saved};
 
-/// USD per million tokens for standard text inference, reviewed 2026-12-01.
-/// Sources: https://platform.claude.com/docs/en/about-claude/pricing and
-/// https://developers.openai.com/api/docs/pricing (plus GPT-5.4 model pages).
+/// Supported built-in cloud platforms for automatic pricing lookup and `slim init --preset`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuiltinPlatform {
+    Anthropic,
+    OpenAi,
+    DeepSeek,
+    OpenRouter,
+    Glm,
+    Kimi,
+    Qwen,
+    MiniMax,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct StarterPrice {
+    pub model: &'static str,
+    pub input: f64,
+    pub cached_input: f64,
+    pub output: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlatformPreset {
+    pub platform: BuiltinPlatform,
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub api_key_env: &'static str,
+    pub anthropic_base_url: Option<&'static str>,
+    pub openai_base_url: Option<&'static str>,
+    pub starter_prices: &'static [StarterPrice],
+}
+
+pub const PLATFORM_PRESETS: &[PlatformPreset] = &[
+    PlatformPreset {
+        platform: BuiltinPlatform::Anthropic,
+        id: "anthropic",
+        display_name: "Anthropic",
+        api_key_env: "ANTHROPIC_API_KEY",
+        anthropic_base_url: Some("https://api.anthropic.com"),
+        openai_base_url: None,
+        starter_prices: &[],
+    },
+    PlatformPreset {
+        platform: BuiltinPlatform::OpenAi,
+        id: "openai",
+        display_name: "OpenAI",
+        api_key_env: "OPENAI_API_KEY",
+        anthropic_base_url: None,
+        openai_base_url: Some("https://api.openai.com"),
+        starter_prices: &[],
+    },
+    PlatformPreset {
+        platform: BuiltinPlatform::DeepSeek,
+        id: "deepseek",
+        display_name: "DeepSeek",
+        api_key_env: "DEEPSEEK_API_KEY",
+        anthropic_base_url: Some("https://api.deepseek.com/anthropic"),
+        openai_base_url: Some("https://api.deepseek.com"),
+        starter_prices: &[
+            StarterPrice {
+                model: "deepseek-flash",
+                input: 0.30,
+                cached_input: 0.006,
+                output: 1.20,
+            },
+            StarterPrice {
+                model: "deepseek-v4-pro",
+                input: 1.32,
+                cached_input: 0.044,
+                output: 3.96,
+            },
+        ],
+    },
+    PlatformPreset {
+        platform: BuiltinPlatform::OpenRouter,
+        id: "openrouter",
+        display_name: "OpenRouter",
+        api_key_env: "OPENROUTER_API_KEY",
+        anthropic_base_url: Some("https://openrouter.ai/api"),
+        openai_base_url: Some("https://openrouter.ai/api/v1"),
+        starter_prices: &[],
+    },
+    PlatformPreset {
+        platform: BuiltinPlatform::Glm,
+        id: "glm",
+        display_name: "Zhipu GLM",
+        api_key_env: "ZHIPU_API_KEY",
+        anthropic_base_url: Some("https://open.bigmodel.cn/api/anthropic"),
+        openai_base_url: Some("https://open.bigmodel.cn/api/paas/v4"),
+        starter_prices: &[
+            StarterPrice {
+                model: "glm-4.7",
+                input: 0.60,
+                cached_input: 0.11,
+                output: 2.20,
+            },
+            StarterPrice {
+                model: "glm-4.5-air",
+                input: 0.20,
+                cached_input: 0.03,
+                output: 1.10,
+            },
+        ],
+    },
+    PlatformPreset {
+        platform: BuiltinPlatform::Kimi,
+        id: "kimi",
+        display_name: "Moonshot Kimi",
+        api_key_env: "MOONSHOT_API_KEY",
+        anthropic_base_url: Some("https://api.moonshot.cn/anthropic"),
+        openai_base_url: Some("https://api.moonshot.cn/v1"),
+        starter_prices: &[
+            StarterPrice {
+                model: "kimi-k2",
+                input: 0.60,
+                cached_input: 0.15,
+                output: 2.50,
+            },
+            StarterPrice {
+                model: "kimi-k2-thinking",
+                input: 0.60,
+                cached_input: 0.15,
+                output: 2.50,
+            },
+        ],
+    },
+    PlatformPreset {
+        platform: BuiltinPlatform::Qwen,
+        id: "qwen",
+        display_name: "Alibaba Qwen",
+        api_key_env: "DASHSCOPE_API_KEY",
+        anthropic_base_url: Some("https://dashscope.aliyuncs.com/apps/anthropic"),
+        openai_base_url: Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        starter_prices: &[
+            StarterPrice {
+                model: "qwen3-coder-plus",
+                input: 1.00,
+                cached_input: 0.20,
+                output: 5.00,
+            },
+            StarterPrice {
+                model: "qwen-plus",
+                input: 0.40,
+                cached_input: 0.08,
+                output: 1.20,
+            },
+        ],
+    },
+    PlatformPreset {
+        platform: BuiltinPlatform::MiniMax,
+        id: "minimax",
+        display_name: "MiniMax",
+        api_key_env: "MINIMAX_API_KEY",
+        anthropic_base_url: Some("https://api.minimaxi.com/anthropic"),
+        openai_base_url: Some("https://api.minimaxi.com/v1"),
+        starter_prices: &[StarterPrice {
+            model: "MiniMax-M2.5",
+            input: 0.30,
+            cached_input: 0.03,
+            output: 1.20,
+        }],
+    },
+];
+
+pub fn preset_by_id(id: &str) -> Option<&'static PlatformPreset> {
+    PLATFORM_PRESETS
+        .iter()
+        .find(|preset| preset.id.eq_ignore_ascii_case(id))
+}
+
+pub fn preset_for_url(base_url: &str) -> Option<&'static PlatformPreset> {
+    let url = Url::parse(base_url).ok()?;
+    let platform = detect_platform(&url)?;
+    PLATFORM_PRESETS
+        .iter()
+        .find(|preset| preset.platform == platform)
+}
+
+pub fn detect_platform(url: &Url) -> Option<BuiltinPlatform> {
+    if url.scheme() != "https" {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    match host.as_str() {
+        "api.anthropic.com" => Some(BuiltinPlatform::Anthropic),
+        "api.openai.com" => Some(BuiltinPlatform::OpenAi),
+        "api.deepseek.com" => Some(BuiltinPlatform::DeepSeek),
+        "openrouter.ai" => Some(BuiltinPlatform::OpenRouter),
+        "open.bigmodel.cn" | "api.z.ai" => Some(BuiltinPlatform::Glm),
+        "api.moonshot.cn" | "api.moonshot.ai" => Some(BuiltinPlatform::Kimi),
+        "dashscope.aliyuncs.com" | "dashscope-intl.aliyuncs.com" => Some(BuiltinPlatform::Qwen),
+        "api.minimax.chat" | "api.minimaxi.com" | "api.minimax.io" => {
+            Some(BuiltinPlatform::MiniMax)
+        }
+        _ => None,
+    }
+}
+
+/// USD per million tokens for standard text inference.
 /// Estimates exclude per-tool charges and account-specific billing adjustments.
 struct Rates {
     input: f64,
@@ -38,6 +236,12 @@ pub(super) fn amounts(metrics: &RequestMetrics) -> (Option<f64>, Option<f64>) {
         .pricing
         .get(model)
         .or_else(|| metrics.pricing.get(&metrics.model));
+    let platform = metrics.builtin_platform.or_else(|| {
+        metrics.official_provider.then_some(match metrics.protocol {
+            Protocol::Anthropic => BuiltinPlatform::Anthropic,
+            Protocol::OpenAi => BuiltinPlatform::OpenAi,
+        })
+    });
     let rate = if let Some(price) = custom {
         // Custom tariffs specify only read, uncached input and output rates.
         // Cache write prices depend on the provider and TTL.
@@ -53,8 +257,8 @@ pub(super) fn amounts(metrics: &RequestMetrics) -> (Option<f64>, Option<f64>) {
             output: price.output,
             paid_cache_writes: false,
         })
-    } else if metrics.official_provider {
-        rates(metrics.protocol, model, prompt_tokens)
+    } else if let Some(platform) = platform {
+        platform_rates(platform, metrics.protocol, model, prompt_tokens)
     } else {
         None
     };
@@ -137,6 +341,122 @@ fn input_cost(protocol: Protocol, usage: &Usage, rate: &Rates) -> Option<f64> {
         }
     };
     Some(uncached as f64 * rate.input + cached as f64 * rate.cached + write_cost)
+}
+
+fn platform_rates(
+    platform: BuiltinPlatform,
+    protocol: Protocol,
+    model: &str,
+    prompt_tokens: Option<u64>,
+) -> Option<Rates> {
+    match platform {
+        BuiltinPlatform::Anthropic | BuiltinPlatform::OpenAi => {
+            rates(protocol, model, prompt_tokens)
+        }
+        BuiltinPlatform::DeepSeek => deepseek_rates(model),
+        BuiltinPlatform::Glm => glm_rates(model),
+        BuiltinPlatform::Kimi => kimi_rates(model),
+        BuiltinPlatform::Qwen => qwen_rates(model),
+        BuiltinPlatform::MiniMax => minimax_rates(model),
+        BuiltinPlatform::OpenRouter => openrouter_rates(model, prompt_tokens),
+    }
+}
+
+fn openrouter_rates(model: &str, prompt_tokens: Option<u64>) -> Option<Rates> {
+    let normalized = model.split_once(':').map_or(model, |(base, _)| base).trim();
+    if let Some((vendor, slug)) = normalized.split_once('/') {
+        let hyphenated = slug.replace('.', "-");
+        return match vendor.to_ascii_lowercase().as_str() {
+            "anthropic" => rates(Protocol::Anthropic, slug, prompt_tokens)
+                .or_else(|| rates(Protocol::Anthropic, &hyphenated, prompt_tokens)),
+            "openai" => rates(Protocol::OpenAi, slug, prompt_tokens),
+            "deepseek" => deepseek_rates(slug),
+            "z-ai" | "zhipu" => glm_rates(slug),
+            "moonshotai" | "moonshot" => kimi_rates(slug),
+            "qwen" => qwen_rates(slug),
+            "minimax" => minimax_rates(slug),
+            _ => None,
+        };
+    }
+    rates(Protocol::Anthropic, normalized, prompt_tokens)
+        .or_else(|| rates(Protocol::OpenAi, normalized, prompt_tokens))
+        .or_else(|| deepseek_rates(normalized))
+        .or_else(|| glm_rates(normalized))
+        .or_else(|| kimi_rates(normalized))
+        .or_else(|| qwen_rates(normalized))
+        .or_else(|| minimax_rates(normalized))
+}
+
+fn simple_rates(input: f64, cached: f64, output: f64) -> Rates {
+    Rates {
+        input,
+        cached,
+        output,
+        paid_cache_writes: false,
+    }
+}
+
+fn deepseek_rates(model: &str) -> Option<Rates> {
+    let lower = model.to_ascii_lowercase();
+    match lower.as_str() {
+        "deepseek-flash" | "deepseek-chat" | "deepseek-v3" | "deepseek-v3.1" | "deepseek-v3.2"
+        | "deepseek-v3-0324" => Some(simple_rates(0.30, 0.006, 1.20)),
+        "deepseek-v4-pro" | "deepseek-reasoner" | "deepseek-r1" | "deepseek-r1-0528" => {
+            Some(simple_rates(1.32, 0.044, 3.96))
+        }
+        _ => None,
+    }
+}
+
+fn glm_rates(model: &str) -> Option<Rates> {
+    let lower = model.to_ascii_lowercase();
+    match lower.as_str() {
+        "glm-4.7" | "glm-4.6" | "glm-4.5" | "glm-4-plus" => Some(simple_rates(0.60, 0.11, 2.20)),
+        "glm-4.5-air" | "glm-4-air" | "glm-4-airx" => Some(simple_rates(0.20, 0.03, 1.10)),
+        "glm-4.5-flash" | "glm-4-flash" => Some(simple_rates(0.01, 0.002, 0.01)),
+        _ => None,
+    }
+}
+
+fn kimi_rates(model: &str) -> Option<Rates> {
+    let lower = model.to_ascii_lowercase();
+    match lower.as_str() {
+        "kimi-k2"
+        | "kimi-k2.5"
+        | "kimi-k2-thinking"
+        | "kimi-k2-0905-preview"
+        | "kimi-k2-0711-preview"
+        | "kimi-k2-turbo-preview" => Some(simple_rates(0.60, 0.15, 2.50)),
+        "moonshot-v1-8k" | "moonshot-v1-32k" | "moonshot-v1-128k" => {
+            Some(simple_rates(0.30, 0.15, 0.30))
+        }
+        _ => None,
+    }
+}
+
+fn qwen_rates(model: &str) -> Option<Rates> {
+    let lower = model.to_ascii_lowercase();
+    match lower.as_str() {
+        "qwen3-coder-plus"
+        | "qwen3-coder"
+        | "qwen-coder-plus"
+        | "qwen3-coder-480b-a35b-instruct" => Some(simple_rates(1.00, 0.20, 5.00)),
+        "qwen3-max" | "qwen-max" | "qwen-max-latest" => Some(simple_rates(1.60, 0.32, 6.40)),
+        "qwen3-plus" | "qwen-plus" | "qwen-plus-latest" => Some(simple_rates(0.40, 0.08, 1.20)),
+        "qwen-turbo" | "qwen-flash" | "qwen3-flash" => Some(simple_rates(0.05, 0.01, 0.20)),
+        _ => None,
+    }
+}
+
+fn minimax_rates(model: &str) -> Option<Rates> {
+    let lower = model.to_ascii_lowercase();
+    match lower.as_str() {
+        "minimax-m2.5" | "minimax-m2.1" | "minimax-m2" | "minimax-m1" => {
+            Some(simple_rates(0.30, 0.03, 1.20))
+        }
+        "minimax-text-01" => Some(simple_rates(0.20, 0.02, 1.10)),
+        _ => None,
+    }
 }
 
 fn rates(protocol: Protocol, model: &str, prompt_tokens: Option<u64>) -> Option<Rates> {
@@ -301,6 +621,7 @@ mod tests {
             }),
             provider_health: None,
             official_provider: true,
+            builtin_platform: None,
         };
         let (_, savings) = amounts(&metrics);
         assert!((savings.unwrap() - 0.000035).abs() < 1e-12);
@@ -308,5 +629,60 @@ mod tests {
         let long = rates(Protocol::OpenAi, "gpt-6.2-sol", Some(272_001)).unwrap();
         assert!((long.input - 2.0 * short.input).abs() < f64::EPSILON);
         assert!((long.output - 1.5 * short.output).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn prices_expanded_builtin_platforms_and_openrouter_slugs() {
+        let cases = [
+            ("https://api.deepseek.com", "deepseek-flash", 0.30, 1.20),
+            (
+                "https://openrouter.ai/api/v1",
+                "anthropic/claude-sonnet-4.6",
+                3.0,
+                15.0,
+            ),
+            (
+                "https://open.bigmodel.cn/api/paas/v4",
+                "glm-4.7",
+                0.60,
+                2.20,
+            ),
+            ("https://api.moonshot.cn/v1", "kimi-k2", 0.60, 2.50),
+            (
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "qwen3-coder-plus",
+                1.00,
+                5.00,
+            ),
+            ("https://api.minimaxi.com/v1", "MiniMax-M2.5", 0.30, 1.20),
+        ];
+        for (url_str, model, input_rate, output_rate) in cases {
+            let url = Url::parse(url_str).unwrap();
+            let platform = detect_platform(&url).expect(url_str);
+            let metrics = RequestMetrics {
+                provider: "p".into(),
+                protocol: Protocol::OpenAi,
+                model: model.into(),
+                session_id: None,
+                status: Some(200),
+                outcome: crate::telemetry::RequestOutcome::Completed,
+                pricing: Default::default(),
+                latency: std::time::Duration::ZERO,
+                compression: None,
+                usage: Some(Usage {
+                    input_tokens: Some(1_000_000),
+                    output_tokens: Some(1_000_000),
+                    ..Usage::default()
+                }),
+                provider_health: None,
+                official_provider: false,
+                builtin_platform: Some(platform),
+            };
+            let (cost, _) = amounts(&metrics);
+            assert!(
+                (cost.unwrap() - (input_rate + output_rate)).abs() < 1e-9,
+                "{url_str} {model}: {cost:?}"
+            );
+        }
     }
 }

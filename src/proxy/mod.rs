@@ -20,10 +20,19 @@ use tokio::{sync::Semaphore, time::timeout};
 
 use crate::{
     compress::{CompressionStats, Compressor},
-    config::{Config, Protocol, Provider},
-    protocol::{Endpoint, FirstEvent, RequestBody, SseProbe},
+    config::{BudgetAction, Config, Protocol, Provider},
+    protocol::{
+        Endpoint, FirstEvent, RequestBody, SseProbe,
+        translate::{
+            OpenAiToAnthropicSseTranslator, anthropic_to_openai_chat,
+            openai_chat_to_anthropic_response, openai_error_to_anthropic,
+        },
+    },
     router::{Outcome, Router as ProviderRouter},
-    telemetry::{ProviderHealth, RequestMetrics, RequestOutcome, Telemetry, UsageObserver},
+    telemetry::{
+        BudgetViolation, BuiltinPlatform, ProviderHealth, RequestMetrics, RequestOutcome,
+        Telemetry, UsageObserver, pricing::detect_platform,
+    },
 };
 
 const REQUEST_BODY_LIMIT: usize = 64 * 1024 * 1024;
@@ -179,7 +188,7 @@ impl GatewayBody {
     ) -> Result<Self, BodyError> {
         let large = bytes.len() >= LARGE_JSON;
         let compress = snapshot.config.compression.enabled
-            && bytes.len() > snapshot.config.compression.min_chars;
+            && bytes.len() > snapshot.config.compression.effective_structured_min_chars();
         let compressor = runtime.compressor.clone();
         let work = move || {
             let mut body = RequestBody::parse(&bytes).map_err(|_| BodyError::Json)?;
@@ -229,6 +238,29 @@ impl GatewayBody {
         let work = move || {
             let result = body
                 .with_model(&name)
+                .map(Bytes::from)
+                .map_err(|_| BodyError::Prepare);
+            (body, result)
+        };
+        let (body, result) = if self.large {
+            runtime.blocking_json(work).await?
+        } else {
+            work()
+        };
+        self.parsed = Some(body);
+        result
+    }
+
+    async fn for_openai_bridge(
+        &mut self,
+        runtime: &Runtime,
+        name: &str,
+    ) -> Result<Bytes, BodyError> {
+        let body = self.parsed.take().ok_or(BodyError::Prepare)?;
+        let name = name.to_owned();
+        let work = move || {
+            let result = anthropic_to_openai_chat(body.value(), &name)
+                .and_then(|translated| serde_json::to_vec(&translated).map_err(|e| e.to_string()))
                 .map(Bytes::from)
                 .map_err(|_| BodyError::Prepare);
             (body, result)
@@ -307,19 +339,96 @@ async fn forward(
         .telemetry
         .as_ref()
         .filter(|_| endpoint.records_usage());
+
+    // Handle Anthropic count_tokens locally when routed exclusively to a bridged OpenAI upstream.
+    if matches!(endpoint, Endpoint::AnthropicCountTokens)
+        && let Some(ref body) = body
+        && snapshot.router.has_anthropic_bridge_only(&body.model)
+    {
+        let estimated = (body.baseline.len() / 4).max(1);
+        return (StatusCode::OK, Json(json!({ "input_tokens": estimated }))).into_response();
+    }
+
+    let budget_violation =
+        telemetry.and_then(|t| t.check_budget(&snapshot.config.budget, session_id.as_deref()));
+    if let Some(violation) = budget_violation {
+        match violation.action {
+            BudgetAction::Warn => {
+                tracing::warn!(
+                    scope = violation.scope.as_str(),
+                    spent_usd = violation.spent_usd,
+                    limit_usd = violation.limit_usd,
+                    "Budget limit exceeded; continuing in warn mode"
+                );
+            }
+            BudgetAction::FallbackTier => {
+                tracing::warn!(
+                    scope = violation.scope.as_str(),
+                    spent_usd = violation.spent_usd,
+                    limit_usd = violation.limit_usd,
+                    min_tier = violation.fallback_min_tier,
+                    "Budget limit exceeded; routing to fallback tier"
+                );
+            }
+            BudgetAction::Block => {
+                tracing::warn!(
+                    scope = violation.scope.as_str(),
+                    spent_usd = violation.spent_usd,
+                    limit_usd = violation.limit_usd,
+                    "Budget limit exceeded; blocking request"
+                );
+                let mut blocked = protocol_error(
+                    protocol,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    &format!(
+                        "Slim {} budget limit exceeded (${:.4} / ${:.4})",
+                        violation.scope.as_str(),
+                        violation.spent_usd,
+                        violation.limit_usd
+                    ),
+                );
+                attach_budget_headers(blocked.headers_mut(), violation);
+                return blocked;
+            }
+        }
+    }
+    let min_tier = match budget_violation {
+        Some(v) if v.action == BudgetAction::FallbackTier => v.fallback_min_tier,
+        _ => 1,
+    };
+    let allow_bridge = matches!(endpoint, Endpoint::AnthropicMessages);
+
     let mut attempted = HashSet::new();
-    let mut last_failure: Option<(Failure, Option<RequestMetrics>)> = None;
+    let mut last_failure: Option<(Failure, Option<RequestMetrics>, bool)> = None;
     while let Some(attempt) = match &body {
-        Some(body) => snapshot.router.select(protocol, &body.model, &attempted),
+        Some(body) => snapshot.router.select_for_request(
+            protocol,
+            &body.model,
+            &attempted,
+            allow_bridge,
+            min_tier,
+        ),
         None => snapshot.router.select_listing_for(protocol, &attempted),
     } {
-        if let Some((_, Some(metrics))) = last_failure.take()
+        if let Some((_, Some(metrics), _)) = last_failure.take()
             && let Some(telemetry) = telemetry
         {
             telemetry.record(metrics);
         }
         let provider = attempt.provider();
         let name = provider.name.clone();
+        let upstream_protocol = provider.protocol;
+        let is_bridged = protocol == Protocol::Anthropic && upstream_protocol == Protocol::OpenAi;
+        let upstream_endpoint = if is_bridged {
+            Endpoint::OpenAiChatCompletions
+        } else {
+            endpoint
+        };
+        let client_model = body
+            .as_ref()
+            .map(|body| body.model.clone())
+            .unwrap_or_default();
         let upstream_model = body
             .as_ref()
             .map(|body| {
@@ -337,17 +446,28 @@ async fn forward(
         };
         let mut request = runtime
             .client
-            .request(method, upstream_url(provider, endpoint, &uri))
-            .headers(upstream_headers(&headers, provider, body.is_some()));
+            .request(method, upstream_url(provider, upstream_endpoint, &uri))
+            .headers(upstream_headers(
+                &headers,
+                provider,
+                body.is_some(),
+                is_bridged,
+            ));
         if let Some(body) = &mut body {
-            match body.for_model(&runtime, &upstream_model).await {
+            let encoded = if is_bridged {
+                body.for_openai_bridge(&runtime, &upstream_model).await
+            } else {
+                body.for_model(&runtime, &upstream_model).await
+            };
+            match encoded {
                 Ok(bytes) => request = request.body(bytes),
                 Err(error) => return error.response(protocol),
             }
         }
+        let platform = detect_platform(&provider.base_url);
         let metrics = telemetry.map(|_| RequestMetrics {
             provider: name.clone(),
-            protocol,
+            protocol: upstream_protocol,
             model: upstream_model,
             status: None,
             outcome: RequestOutcome::Cancelled,
@@ -357,12 +477,11 @@ async fn forward(
             usage: None,
             provider_health: None,
             session_id: session_id.clone(),
-            official_provider: provider.base_url.scheme() == "https"
-                && provider.base_url.host_str()
-                    == Some(match protocol {
-                        Protocol::Anthropic => "api.anthropic.com",
-                        Protocol::OpenAi => "api.openai.com",
-                    }),
+            official_provider: matches!(
+                platform,
+                Some(BuiltinPlatform::Anthropic | BuiltinPlatform::OpenAi)
+            ),
+            builtin_platform: platform,
         });
         let started = Instant::now();
         let mut pending = telemetry
@@ -377,7 +496,7 @@ async fn forward(
             });
         let result = timeout(
             snapshot.config.server.first_byte_timeout,
-            prepare(request, protocol),
+            prepare(request, upstream_protocol),
         )
         .await;
         let mut metrics = pending.as_mut().and_then(|watch| watch.metrics.take());
@@ -394,14 +513,25 @@ async fn forward(
                     metrics.provider_health = Some(health.into());
                     metrics.compression = compression;
                     if status.is_success() && !prepared.event_error {
-                        watch.observer = Some(UsageObserver::new(protocol, prepared.is_sse()));
+                        watch.observer =
+                            Some(UsageObserver::new(upstream_protocol, prepared.is_sse()));
                         watch.remaining = prepared.response.content_length();
                         watch.at_eof =
                             matches!(status, StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT);
                     }
                     watch.metrics = Some(metrics);
                 }
-                return prepared.into_response(pending);
+                let mut response = if is_bridged {
+                    prepared
+                        .into_bridged_anthropic_response(client_model, pending)
+                        .await
+                } else {
+                    prepared.into_response(pending)
+                };
+                if let Some(violation) = budget_violation {
+                    attach_budget_headers(response.headers_mut(), violation);
+                }
+                return response;
             }
             Ok(Err(Failure::Status(response))) => {
                 let status = response.status();
@@ -447,38 +577,65 @@ async fn forward(
             metrics.provider_health = Some(health.into());
         }
         attempted.insert(name);
-        last_failure = Some((failure, metrics));
+        last_failure = Some((failure, metrics, is_bridged));
     }
 
-    let final_failure = last_failure.map(|(failure, metrics)| {
+    let final_failure = last_failure.map(|(failure, metrics, was_bridged)| {
         if let Some((telemetry, mut metrics)) = telemetry.zip(metrics) {
             metrics.compression = compression;
             telemetry.record(metrics);
         }
-        failure
+        (failure, was_bridged)
     });
-    match final_failure {
-        Some(Failure::Status(response)) => Prepared::new(*response).into_response(None),
-        Some(Failure::Sse(response, _)) => response.into_response(None),
-        Some(Failure::Timeout) => protocol_error(
+    let mut response = match final_failure {
+        Some((Failure::Status(response), true)) => {
+            Prepared::new(*response)
+                .into_bridged_anthropic_response(String::new(), None)
+                .await
+        }
+        Some((Failure::Status(response), false)) => Prepared::new(*response).into_response(None),
+        Some((Failure::Sse(response, _), _)) => response.into_response(None),
+        Some((Failure::Timeout, _)) => protocol_error(
             protocol,
             StatusCode::GATEWAY_TIMEOUT,
             "api_error",
             "The upstream timed out before its first response",
         ),
-        Some(Failure::Connection) => protocol_error(
+        Some((Failure::Connection, _)) => protocol_error(
             protocol,
             StatusCode::BAD_GATEWAY,
             "api_error",
             "The upstream connection ended before its first response",
         ),
-        None => protocol_error(
-            protocol,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "overloaded_error",
-            "No available upstream for this protocol and model",
-        ),
+        None => {
+            if let Some(violation) = budget_violation
+                && violation.action == BudgetAction::FallbackTier
+            {
+                protocol_error(
+                    protocol,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    &format!(
+                        "Slim {} budget limit exceeded (${:.4} / ${:.4}) and no fallback tier upstream is available",
+                        violation.scope.as_str(),
+                        violation.spent_usd,
+                        violation.limit_usd
+                    ),
+                )
+            } else {
+                protocol_error(
+                    protocol,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "overloaded_error",
+                    "No available upstream for this protocol and model",
+                )
+            }
+        }
+    };
+    if let Some(violation) = budget_violation {
+        attach_budget_headers(response.headers_mut(), violation);
     }
+    response
 }
 
 fn model_listing_protocol(headers: &HeaderMap, router: &ProviderRouter) -> Protocol {
@@ -612,6 +769,143 @@ impl Prepared {
         *response.headers_mut() = headers;
         response
     }
+
+    async fn into_bridged_anthropic_response(
+        self,
+        client_model: String,
+        mut observation: Option<ResponseObservation>,
+    ) -> Response {
+        let status = self.response.status();
+        let is_sse = self.is_sse();
+        let mut headers = self.response.headers().clone();
+        remove_hop_headers(&mut headers);
+        headers.remove(header::CONTENT_LENGTH);
+
+        if status.is_success() && is_sse {
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream; charset=utf-8"),
+            );
+            let prefix = stream::iter(self.chunks.into_iter().map(Ok::<_, reqwest::Error>));
+            let upstream = prefix.chain(self.response.bytes_stream());
+            let translator = OpenAiToAnthropicSseTranslator::new(client_model);
+            let chunks = stream::unfold(
+                (upstream, observation, translator, false),
+                |(mut upstream, mut observation, mut translator, done)| async move {
+                    if done {
+                        return None;
+                    }
+                    loop {
+                        match upstream.next().await {
+                            Some(Ok(chunk)) => {
+                                if let Some(watch) = &mut observation {
+                                    watch.observe(&Ok(chunk.clone()));
+                                }
+                                let translated = translator.push(&chunk);
+                                if !translated.is_empty() {
+                                    return Some((
+                                        Ok::<Bytes, reqwest::Error>(Bytes::from(translated)),
+                                        (upstream, observation, translator, false),
+                                    ));
+                                }
+                            }
+                            Some(Err(err)) => {
+                                if let Some(watch) = &mut observation {
+                                    watch.observe(&Err(err));
+                                    return None;
+                                }
+                                return Some((Err(err), (upstream, observation, translator, true)));
+                            }
+                            None => {
+                                if let Some(watch) = &mut observation {
+                                    watch.at_eof = true;
+                                }
+                                let tail = translator.finish();
+                                if !tail.is_empty() {
+                                    return Some((
+                                        Ok(Bytes::from(tail)),
+                                        (upstream, observation, translator, true),
+                                    ));
+                                }
+                                return None;
+                            }
+                        }
+                    }
+                },
+            );
+            let mut response = Response::new(Body::from_stream(chunks));
+            *response.status_mut() = status;
+            *response.headers_mut() = headers;
+            return response;
+        }
+
+        // Collect full body for non-streaming JSON or error translation.
+        let mut raw = Vec::new();
+        for chunk in self.chunks {
+            if let Some(watch) = &mut observation {
+                watch.observe(&Ok(chunk.clone()));
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let mut body_stream = self.response.bytes_stream();
+        while let Some(item) = body_stream.next().await {
+            match item {
+                Ok(chunk) => {
+                    if let Some(watch) = &mut observation {
+                        watch.observe(&Ok(chunk.clone()));
+                    }
+                    raw.extend_from_slice(&chunk);
+                }
+                Err(err) => {
+                    if let Some(watch) = &mut observation {
+                        watch.observe(&Err(err));
+                    }
+                    return protocol_error(
+                        Protocol::Anthropic,
+                        StatusCode::BAD_GATEWAY,
+                        "api_error",
+                        "The upstream response ended before completion",
+                    );
+                }
+            }
+        }
+        if let Some(watch) = &mut observation {
+            watch.at_eof = true;
+        }
+
+        let translated = if status.is_success() {
+            match openai_chat_to_anthropic_response(&raw, &client_model) {
+                Ok(bytes) => {
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    bytes
+                }
+                Err(_) => {
+                    return protocol_error(
+                        Protocol::Anthropic,
+                        StatusCode::BAD_GATEWAY,
+                        "api_error",
+                        "Could not translate upstream OpenAI response into Anthropic format",
+                    );
+                }
+            }
+        } else if let Some(error_bytes) = openai_error_to_anthropic(&raw) {
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            error_bytes
+        } else {
+            raw
+        };
+
+        let mut response = Response::new(Body::from(translated));
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        response
+    }
 }
 
 async fn prepare(
@@ -695,7 +989,12 @@ fn is_version_segment(segment: &str) -> bool {
             }))
 }
 
-fn upstream_headers(incoming: &HeaderMap, provider: &Provider, has_json_body: bool) -> HeaderMap {
+fn upstream_headers(
+    incoming: &HeaderMap,
+    provider: &Provider,
+    has_json_body: bool,
+    is_bridged: bool,
+) -> HeaderMap {
     let mut headers = incoming.clone();
     remove_hop_headers(&mut headers);
     headers.remove(header::HOST);
@@ -712,6 +1011,21 @@ fn upstream_headers(incoming: &HeaderMap, provider: &Provider, has_json_body: bo
             HeaderValue::from_static("application/json"),
         );
     }
+    if is_bridged {
+        headers.remove("anthropic-version");
+        headers.remove("anthropic-beta");
+        headers.remove("anthropic-dangerous-direct-browser-access");
+        if provider.forward_client_auth
+            && provider.api_key.is_none()
+            && !headers.contains_key(header::AUTHORIZATION)
+            && let Some(key) = headers.remove("x-api-key")
+            && let Ok(key_str) = key.to_str()
+            && let Ok(mut bearer) = HeaderValue::from_str(&format!("Bearer {key_str}"))
+        {
+            bearer.set_sensitive(true);
+            headers.insert(header::AUTHORIZATION, bearer);
+        }
+    }
     if !provider.forward_client_auth || provider.api_key.is_some() {
         headers.remove(header::AUTHORIZATION);
         headers.remove("x-api-key");
@@ -727,6 +1041,26 @@ fn upstream_headers(incoming: &HeaderMap, provider: &Provider, has_json_body: bo
         }
     }
     headers
+}
+
+fn attach_budget_headers(headers: &mut HeaderMap, violation: BudgetViolation) {
+    let action = match violation.action {
+        BudgetAction::Warn => "warn",
+        BudgetAction::FallbackTier => "fallback_tier",
+        BudgetAction::Block => "block",
+    };
+    headers.insert(
+        HeaderName::from_static("x-slim-budget-action"),
+        HeaderValue::from_static(action),
+    );
+    if let Ok(status) = HeaderValue::from_str(&format!(
+        "{}={:.4}/{:.4}",
+        violation.scope.as_str(),
+        violation.spent_usd,
+        violation.limit_usd
+    )) {
+        headers.insert(HeaderName::from_static("x-slim-budget-status"), status);
+    }
 }
 
 fn remove_hop_headers(headers: &mut HeaderMap) {
