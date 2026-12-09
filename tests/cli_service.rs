@@ -19,10 +19,10 @@ use tokio::{
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const AGENT_EXIT: i32 = 37;
-const AGENT_DIRECTORY: &str = "SLIMGATE_CLI_TEST_AGENT_DIRECTORY";
+const AGENT_DIRECTORY: &str = "SLIM_CLI_TEST_AGENT_DIRECTORY";
 
 fn cli(data: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_slimgate"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_slim"));
     command
         .arg("--data-dir")
         .arg(data)
@@ -46,7 +46,7 @@ async fn init_writes_a_configuration_once() -> anyhow::Result<()> {
 
     let config_path = data.path().join("config.yaml");
     let initial = fs::read(&config_path)?;
-    let config = slimgate::config::Config::load(&config_path)?;
+    let config = slim::config::Config::load(&config_path)?;
     assert_eq!(config.providers.len(), 2);
 
     let mut command = cli(data.path());
@@ -105,7 +105,7 @@ async fn detached_start_reports_readiness_and_reloads_replaced_config() -> anyho
     let mut ready = String::new();
     timeout(STARTUP_TIMEOUT, stdout.read_line(&mut ready)).await??;
     let (_, details) = ready
-        .split_once("SlimGate is listening at ")
+        .split_once("Slim is listening at ")
         .ok_or_else(|| anyhow::anyhow!("missing readiness line: {ready:?}"))?;
     let (address, pid) = details
         .split_once(" (PID ")
@@ -424,7 +424,7 @@ async fn background_status_stop_and_stats_lifecycle() -> anyhow::Result<()> {
     );
     let ready = String::from_utf8_lossy(&started.stdout);
     let (_, details) = ready
-        .split_once("SlimGate is listening at ")
+        .split_once("Slim is listening at ")
         .ok_or_else(|| anyhow::anyhow!("missing readiness line: {ready:?}"))?;
     let (address, pid) = details
         .split_once(" (PID ")
@@ -436,7 +436,7 @@ async fn background_status_stop_and_stats_lifecycle() -> anyhow::Result<()> {
     assert!(status_running.status.success());
     let running_text = String::from_utf8_lossy(&status_running.stdout);
     assert!(
-        running_text.contains("SlimGate is running at"),
+        running_text.contains("Slim is running at"),
         "{running_text}"
     );
 
@@ -475,7 +475,7 @@ async fn background_status_stop_and_stats_lifecycle() -> anyhow::Result<()> {
         String::from_utf8_lossy(&stopped.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&stopped.stdout).contains("Stopped SlimGate"),
+        String::from_utf8_lossy(&stopped.stdout).contains("Stopped Slim"),
         "{}",
         String::from_utf8_lossy(&stopped.stdout)
     );
@@ -483,7 +483,7 @@ async fn background_status_stop_and_stats_lifecycle() -> anyhow::Result<()> {
     let status_stopped = timeout(STARTUP_TIMEOUT, cli(&data_dir).arg("status").output()).await??;
     assert!(status_stopped.status.success());
     assert!(
-        String::from_utf8_lossy(&status_stopped.stdout).contains("SlimGate is not running"),
+        String::from_utf8_lossy(&status_stopped.stdout).contains("Slim is not running"),
         "{}",
         String::from_utf8_lossy(&status_stopped.stdout)
     );
@@ -509,7 +509,7 @@ async fn shell_install_and_uninstall_preserve_existing_profile() -> anyhow::Resu
     assert!(installed.status.success(), "{installed:?}");
     let after_install = fs::read_to_string(&profile)?;
     assert!(after_install.starts_with(original));
-    assert!(after_install.contains("slimgate wrap -- claude"));
+    assert!(after_install.contains("slim wrap -- claude"));
 
     let uninstalled = timeout(
         STARTUP_TIMEOUT,
@@ -556,7 +556,7 @@ async fn wrap_disable_env_runs_command_directly_without_config() -> anyhow::Resu
     let output = timeout(
         STARTUP_TIMEOUT,
         cli(dir.path())
-            .env("SLIMGATE_DISABLE", "1")
+            .env("SLIM_DISABLE", "1")
             .args(["wrap", "--"])
             .arg(&script)
             .output(),

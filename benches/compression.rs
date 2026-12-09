@@ -9,7 +9,7 @@ use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_mai
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use slimgate::{
+use slim::{
     compress::{CompressionStats, Compressor},
     config::{Compression, Protocol},
 };
@@ -46,8 +46,8 @@ fn read_samples(dir: &Path) -> anyhow::Result<Vec<Sample>> {
 }
 
 fn benchmark(criterion: &mut Criterion) {
-    let dir = env::var_os("SLIMGATE_BENCH_CORPUS").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/slimgate-log-corpus"),
+    let dir = env::var_os("SLIM_BENCH_CORPUS").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/slim-log-corpus"),
         PathBuf::from,
     );
     let samples = match read_samples(&dir) {

@@ -18,7 +18,7 @@ use axum::{
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use slimgate::{config::Config, proxy::Runtime, telemetry::Telemetry};
+use slim::{config::Config, proxy::Runtime, telemetry::Telemetry};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time};
 
 const SESSION_ID: &str = "pipeline-session";
@@ -345,7 +345,7 @@ providers:
         );
         let output = compressed["input"][1]["output"].as_str().unwrap();
         assert!(output.starts_with("original head") && output.ends_with("original tail\n"));
-        assert!(output.contains("SlimGate omitted"));
+        assert!(output.contains("Slim omitted"));
         assert!(output.len() < original.len());
 
         let blobs =

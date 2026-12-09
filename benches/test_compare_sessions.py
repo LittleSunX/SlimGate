@@ -63,7 +63,7 @@ class ComparisonTest(unittest.TestCase):
         self.assertIsNone(missing_summary["cache_hit_ratio"])
 
     def test_report_and_task_mismatch(self):
-        binary = Path(os.environ.get("SLIMGATE_BINARY", "target/debug/slimgate")).resolve()
+        binary = Path(os.environ.get("SLIM_BINARY", "target/debug/slim")).resolve()
         if os.name == "nt" and not binary.suffix:
             binary = binary.with_suffix(".exe")
         with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:

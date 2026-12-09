@@ -159,7 +159,7 @@ impl Telemetry {
         let dropped = Arc::new(AtomicU64::new(0));
         let dropped_for_writer = Arc::clone(&dropped);
         let mut storage = storage.clone();
-        let writer = thread::Builder::new().name("slimgate-telemetry".into()).spawn(move || {
+        let writer = thread::Builder::new().name("slim-telemetry".into()).spawn(move || {
             maintain_database(&mut connection, &storage);
             let mut batch = Vec::with_capacity(MAX_BATCH_SIZE);
             let mut last_maintenance = std::time::Instant::now();

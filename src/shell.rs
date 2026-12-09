@@ -5,10 +5,12 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
-use slimgate::locale::Language;
+use slim::locale::Language;
 
-const BEGIN_MARKER: &str = "# >>> slimgate shell integration >>>";
-const END_MARKER: &str = "# <<< slimgate shell integration <<<";
+const BEGIN_MARKER: &str = "# >>> slim shell integration >>>";
+const END_MARKER: &str = "# <<< slim shell integration <<<";
+const LEGACY_BEGIN_MARKER: &str = "# >>> slimgate shell integration >>>";
+const LEGACY_END_MARKER: &str = "# <<< slimgate shell integration <<<";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum ShellKind {
@@ -67,12 +69,12 @@ pub fn render_snippet(shell: ShellKind, agents: &[String]) -> Result<String> {
         match shell {
             ShellKind::PowerShell => {
                 body.push_str(&format!(
-                    "function {agent} {{\n    if ($env:SLIMGATE_DISABLE -eq '1') {{\n        $cmd = Get-Command {agent} -CommandType Application,ExternalScript | Select-Object -First 1\n        if ($cmd) {{ & $cmd @args }}\n        return\n    }}\n    slimgate wrap -- {agent} @args\n}}\n"
+                    "function {agent} {{\n    if ($env:SLIM_DISABLE -eq '1') {{\n        $cmd = Get-Command {agent} -CommandType Application,ExternalScript | Select-Object -First 1\n        if ($cmd) {{ & $cmd @args }}\n        return\n    }}\n    slim wrap -- {agent} @args\n}}\n"
                 ));
             }
             ShellKind::Bash | ShellKind::Zsh => {
                 body.push_str(&format!(
-                    "{agent}() {{\n  if [ \"${{SLIMGATE_DISABLE:-}}\" = \"1\" ]; then\n    command {agent} \"$@\"\n  else\n    slimgate wrap -- {agent} \"$@\"\n  fi\n}}\n"
+                    "{agent}() {{\n  if [ \"${{SLIM_DISABLE:-}}\" = \"1\" ]; then\n    command {agent} \"$@\"\n  else\n    slim wrap -- {agent} \"$@\"\n  fi\n}}\n"
                 ));
             }
         }
@@ -283,13 +285,14 @@ fn remove_managed_block(existing: &str) -> (String, bool) {
     let mut inside = false;
     let mut removed = false;
     for line in existing.lines() {
-        if line.trim() == BEGIN_MARKER {
+        let trimmed = line.trim();
+        if trimmed == BEGIN_MARKER || trimmed == LEGACY_BEGIN_MARKER {
             inside = true;
             removed = true;
             continue;
         }
         if inside {
-            if line.trim() == END_MARKER {
+            if trimmed == END_MARKER || trimmed == LEGACY_END_MARKER {
                 inside = false;
             }
             continue;
@@ -319,13 +322,13 @@ mod tests {
         let ps = render_snippet(ShellKind::PowerShell, &["claude".into(), "codex".into()])?;
         assert!(ps.contains("function claude {"));
         assert!(ps.contains("function codex {"));
-        assert!(ps.contains("SLIMGATE_DISABLE"));
-        assert!(ps.contains("slimgate wrap -- claude @args"));
+        assert!(ps.contains("SLIM_DISABLE"));
+        assert!(ps.contains("slim wrap -- claude @args"));
 
         let zsh = render_snippet(ShellKind::Zsh, &["claude".into()])?;
         assert!(zsh.contains("claude() {"));
         assert!(zsh.contains("command claude \"$@\""));
-        assert!(zsh.contains("slimgate wrap -- claude \"$@\""));
+        assert!(zsh.contains("slim wrap -- claude \"$@\""));
 
         assert!(render_snippet(ShellKind::Bash, &["claude; rm -rf /".into()]).is_err());
         Ok(())
@@ -347,6 +350,13 @@ mod tests {
         let (untouched, changed_again) = remove_managed_block(&restored);
         assert!(!changed_again);
         assert_eq!(untouched, existing);
+
+        let legacy = format!(
+            "{existing}\n{LEGACY_BEGIN_MARKER}\nclaude() {{ slimgate wrap -- claude \"$@\"; }}\n{LEGACY_END_MARKER}\n"
+        );
+        let migrated = upsert_managed_block(&legacy, &block);
+        assert!(!migrated.contains("slimgate"));
+        assert!(migrated.contains("slim wrap -- claude"));
         Ok(())
     }
 }

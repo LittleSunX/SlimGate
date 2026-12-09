@@ -91,7 +91,7 @@ def collect(name, command, destination, env, cwd=REPO, origin="workspace command
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=REPO / "target" / "slimgate-log-corpus")
+    parser.add_argument("--output", type=Path, default=REPO / "target" / "slim-log-corpus")
     args = parser.parse_args()
     destination = args.output.resolve()
     destination.mkdir(parents=True, exist_ok=True)

@@ -125,7 +125,7 @@ fn collapse_test_pass(input: &str) -> Option<String> {
     let insertion = insertion?;
     output.insert_str(
         insertion,
-        &format!("[SlimGate omitted {passing} passing tests]\n"),
+        &format!("[Slim omitted {passing} passing tests]\n"),
     );
     Some(output)
 }
@@ -243,7 +243,7 @@ fn collapse_repeated_lines(input: &str) -> Option<String> {
             continue;
         }
 
-        let marker = format!("[SlimGate omitted {repeated} repeated lines]\n");
+        let marker = format!("[Slim omitted {repeated} repeated lines]\n");
         if marker.len() < line.len() * repeated {
             output.push_str(&marker);
             changed = true;
@@ -383,7 +383,7 @@ fn truncate_arrays(value: &mut Value) -> bool {
     items.splice(
         KEPT..total - KEPT,
         std::iter::once(Value::String(format!(
-            "[SlimGate omitted {omitted} of {total} items]"
+            "[Slim omitted {omitted} of {total} items]"
         ))),
     );
     true
@@ -415,7 +415,7 @@ fn head_tail_truncate(input: &str, context: &RuleContext<'_>) -> Option<String> 
         input.char_indices().rev().nth(kept - 1)?.0
     };
     let omitted = input[head..tail].lines().count();
-    let mut marker = format!("\n[SlimGate omitted {omitted} lines");
+    let mut marker = format!("\n[Slim omitted {omitted} lines");
     if let Some(path) = context.blob_path {
         let _ = write!(marker, ". Read {} for the original output", path.display());
     }
@@ -425,10 +425,6 @@ fn head_tail_truncate(input: &str, context: &RuleContext<'_>) -> Option<String> 
 
 fn append_omission(output: &mut String, count: &mut usize, kind: &str) {
     if *count > 0 {
-        let _ = writeln!(
-            output,
-            "[SlimGate omitted {} {kind}]",
-            std::mem::take(count)
-        );
+        let _ = writeln!(output, "[Slim omitted {} {kind}]", std::mem::take(count));
     }
 }

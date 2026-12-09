@@ -2,6 +2,13 @@
 
 本项目的所有重要变更都会记录在此文件中。版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [Unreleased]
+
+### 变更（Changed）
+
+- **项目更名为 Slim（`slim`）**：包名、CLI 命令、默认数据目录（`~/.slim/`）、环境变量前缀（`SLIM_LANG` / `SLIM_DISABLE`）与仓库地址统一更名为 `slim`（原 SlimGate）；`slim shell install` 与 `slim shell uninstall` 兼容自动清理旧版 `slimgate` Shell 集成块。
+- **多 Agent 适配层（`src/agents.rs`）**：抽离独立的只读配置发现与无侵入 `wrap` 适配层，支持 Claude Code、Codex CLI（`~/.codex/config.toml` 与 `-c` 覆盖）、Aider（`~/.aider.conf.yml`）以及通用 `*_BASE_URL` / `*_API_BASE` 环境变量。
+
 ## [0.2.0] - 2026-12-09
 
 ### 新增（Added）

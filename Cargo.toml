@@ -1,10 +1,10 @@
 [package]
-name = "slimgate"
+name = "slim"
 version = "0.2.0"
 edition = "2024"
 description = "A local reverse proxy for coding agent APIs"
 license = "MIT"
-repository = "https://github.com/LittleSunX/SlimGate"
+repository = "https://github.com/LittleSunX/slim"
 
 [dependencies]
 anyhow = "1"

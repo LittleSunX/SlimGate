@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use slimgate::{
+use slim::{
     config::Config,
     locale::Language,
     proxy::Runtime,
@@ -38,7 +38,7 @@ pub fn db_path(data_dir: &Path) -> PathBuf {
 }
 
 fn pid_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("slimgate.pid")
+    data_dir.join("slim.pid")
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -166,7 +166,7 @@ impl Service {
             };
             let path = pid_path(data_dir);
             if let Err(error) = write_pid_record(&path, &record) {
-                tracing::warn!(%error, "Could not write SlimGate PID file");
+                tracing::warn!(%error, "Could not write Slim PID file");
                 None
             } else {
                 Some(path)
@@ -174,7 +174,7 @@ impl Service {
         } else {
             None
         };
-        tracing::info!(listen = %address, session = session.as_deref(), "{}", language.text("SlimGate is listening", "SlimGate 正在监听"));
+        tracing::info!(listen = %address, session = session.as_deref(), "{}", language.text("Slim is listening", "Slim 正在监听"));
         Ok(Self {
             address,
             language,
@@ -331,10 +331,7 @@ fn watch_config(
                     telemetry.update_storage(&storage).await;
                     tracing::info!(
                         "{}",
-                        language.text(
-                            "Reloaded SlimGate configuration",
-                            "已重新加载 SlimGate 配置"
-                        )
+                        language.text("Reloaded Slim configuration", "已重新加载 Slim 配置")
                     );
                 }
                 Err(error) => {
@@ -477,17 +474,17 @@ pub async fn background(path: &Path, data_dir: &Path, language: Language) -> Res
     if let Some(active) = active_daemon(data_dir).await {
         match language {
             Language::English => println!(
-                "SlimGate is already running at {} (PID {})",
+                "Slim is already running at {} (PID {})",
                 active.listen, active.pid
             ),
             Language::SimplifiedChinese => println!(
-                "SlimGate 已在后台运行，监听 {}（PID {}）",
+                "Slim 已在后台运行，监听 {}（PID {}）",
                 active.listen, active.pid
             ),
         }
         return Ok(());
     }
-    let log_path = data_dir.join("slimgate.log");
+    let log_path = data_dir.join("slim.log");
     let log = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -512,8 +509,8 @@ pub async fn background(path: &Path, data_dir: &Path, language: Language) -> Res
     detach(&mut command)
         .context(language.text("Could not detach from the terminal", "无法脱离终端"))?;
     let mut child = Command::from(command).spawn().context(language.text(
-        "Could not launch SlimGate in the background",
-        "无法在后台启动 SlimGate",
+        "Could not launch Slim in the background",
+        "无法在后台启动 Slim",
     ))?;
     let pid = child
         .id()
@@ -540,10 +537,10 @@ pub async fn background(path: &Path, data_dir: &Path, language: Language) -> Res
     let log_path = log_path.display();
     match language {
         Language::English => {
-            println!("SlimGate is listening at {address} (PID {pid}). Log: {log_path}")
+            println!("Slim is listening at {address} (PID {pid}). Log: {log_path}")
         }
         Language::SimplifiedChinese => {
-            println!("SlimGate 正在监听 {address}（PID {pid}）。日志位于 {log_path}")
+            println!("Slim 正在监听 {address}（PID {pid}）。日志位于 {log_path}")
         }
     }
     Ok(())
@@ -600,24 +597,18 @@ pub async fn status(data_dir: &Path, language: Language) -> Result<()> {
     match active_daemon(data_dir).await {
         Some(active) => match language {
             Language::English => {
-                println!(
-                    "SlimGate is running at {} (PID {})",
-                    active.listen, active.pid
-                );
+                println!("Slim is running at {} (PID {})", active.listen, active.pid);
             }
             Language::SimplifiedChinese => {
-                println!(
-                    "SlimGate 运行中 · 监听 {} · PID {}",
-                    active.listen, active.pid
-                );
+                println!("Slim 运行中 · 监听 {} · PID {}", active.listen, active.pid);
             }
         },
         None => match language {
-            Language::English => println!(
-                "SlimGate is not running (run 'slimgate start -b' or 'slimgate wrap -- claude')"
-            ),
+            Language::English => {
+                println!("Slim is not running (run 'slim start -b' or 'slim wrap -- claude')")
+            }
             Language::SimplifiedChinese => println!(
-                "SlimGate 未在后台运行（可运行 slimgate start -b 启动，或直接用 slimgate wrap -- claude）"
+                "Slim 未在后台运行（可运行 slim start -b 启动，或直接用 slim wrap -- claude）"
             ),
         },
     }
@@ -640,24 +631,21 @@ pub async fn status(data_dir: &Path, language: Language) -> Result<()> {
 
 pub async fn stop(data_dir: &Path, language: Language) -> Result<()> {
     let Some(active) = active_daemon(data_dir).await else {
-        println!(
-            "{}",
-            language.text("SlimGate is not running", "SlimGate 未在运行")
-        );
+        println!("{}", language.text("Slim is not running", "Slim 未在运行"));
         return Ok(());
     };
     terminate_daemon(active.pid, active.listen, language).await?;
     remove_own_pid_record(&pid_path(data_dir), active.pid);
     match language {
-        Language::English => println!("Stopped SlimGate (PID {})", active.pid),
-        Language::SimplifiedChinese => println!("已停止 SlimGate（PID {}）", active.pid),
+        Language::English => println!("Stopped Slim (PID {})", active.pid),
+        Language::SimplifiedChinese => println!("已停止 Slim（PID {}）", active.pid),
     }
     Ok(())
 }
 
 fn write_pid_record(path: &Path, record: &PidRecord) -> Result<()> {
     let mut temp = tempfile::Builder::new()
-        .prefix("slimgate-pid-")
+        .prefix("slim-pid-")
         .tempfile_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
     serde_json::to_writer(&mut temp, record)?;
     temp.flush()?;
@@ -726,7 +714,7 @@ fn is_pid_running(pid: u32) -> bool {
         return false;
     };
     let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
-    text.contains(&format!("\"{pid}\"")) && text.contains("slimgate")
+    text.contains(&format!("\"{pid}\"")) && text.contains("slim")
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -737,13 +725,13 @@ fn is_pid_running(_pid: u32) -> bool {
 #[cfg(unix)]
 async fn terminate_daemon(pid: u32, address: SocketAddr, language: Language) -> Result<()> {
     let pid_t = libc::pid_t::try_from(pid)
-        .context(language.text("Invalid PID in slimgate.pid", "slimgate.pid 中的 PID 无效"))?;
-    // The PID was verified to be listening on SlimGate's configured socket.
+        .context(language.text("Invalid PID in slim.pid", "slim.pid 中的 PID 无效"))?;
+    // The PID was verified to be listening on Slim's configured socket.
     if unsafe { libc::kill(pid_t, libc::SIGTERM) } != 0
         && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     {
         return Err(io::Error::last_os_error())
-            .context(language.text("Could not stop SlimGate", "无法停止 SlimGate"));
+            .context(language.text("Could not stop Slim", "无法停止 Slim"));
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
@@ -771,7 +759,7 @@ async fn terminate_daemon(pid: u32, address: SocketAddr, language: Language) -> 
     if !status.success() && is_pid_running(pid) {
         bail!(
             "{} (PID {pid})",
-            language.text("Could not stop SlimGate", "无法停止 SlimGate")
+            language.text("Could not stop Slim", "无法停止 Slim")
         );
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -802,7 +790,7 @@ pub async fn wrap(
         "Provide an Agent command to wrap",
         "请提供要启动的 Agent 命令",
     ))?;
-    if std::env::var("SLIMGATE_DISABLE").is_ok_and(|value| value.trim() == "1") {
+    if std::env::var("SLIM_DISABLE").is_ok_and(|value| value.trim() == "1") {
         let status = run_direct_agent(program, args, language).await?;
         return Ok(exit_code_from_status(status));
     }

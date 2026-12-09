@@ -223,7 +223,7 @@ pub fn format_one_line_summary(summary: &StatsSummary, language: Language) -> St
             }
         }
     }
-    format!("[SlimGate] {}", parts.join(" · "))
+    format!("[Slim] {}", parts.join(" · "))
 }
 
 pub fn format_stats_report(
@@ -232,20 +232,18 @@ pub fn format_stats_report(
     language: Language,
 ) -> String {
     let header = match (scope, language) {
-        (StatsScope::Days(1), Language::SimplifiedChinese) => {
-            "SlimGate · 今日统计（本地时间）".into()
-        }
-        (StatsScope::Days(1), Language::English) => "SlimGate · Today (local)".into(),
+        (StatsScope::Days(1), Language::SimplifiedChinese) => "Slim · 今日统计（本地时间）".into(),
+        (StatsScope::Days(1), Language::English) => "Slim · Today (local)".into(),
         (StatsScope::Days(days), Language::SimplifiedChinese) => {
-            format!("SlimGate · 近 {days} 天统计（本地时间）")
+            format!("Slim · 近 {days} 天统计（本地时间）")
         }
         (StatsScope::Days(days), Language::English) => {
-            format!("SlimGate · Last {days} days (local)")
+            format!("Slim · Last {days} days (local)")
         }
         (StatsScope::Session(id), Language::SimplifiedChinese) => {
-            format!("SlimGate · 会话统计 {id}")
+            format!("Slim · 会话统计 {id}")
         }
-        (StatsScope::Session(id), Language::English) => format!("SlimGate · Session {id}"),
+        (StatsScope::Session(id), Language::English) => format!("Slim · Session {id}"),
     };
     let mut lines = vec![header];
     let spend = summary.cost_usd.map_or_else(|| "—".into(), format_usd);

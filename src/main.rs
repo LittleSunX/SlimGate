@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use reqwest::Url;
-use slimgate::{
+use slim::{
     config::Config,
     locale::Language,
     telemetry::stats::{StatsScope, format_stats_report, read_stats},
@@ -27,11 +27,11 @@ use agents::{DiscoveredUpstreams, OFFICIAL_ANTHROPIC_URL, OFFICIAL_OPENAI_URL};
 #[derive(Parser)]
 #[command(version, about = "A local reverse proxy for coding agent APIs")]
 struct Cli {
-    /// YAML configuration path (default: ~/.slimgate/config.yaml)
+    /// YAML configuration path (default: ~/.slim/config.yaml)
     #[arg(global = true, long, value_name = "PATH")]
     config: Option<PathBuf>,
 
-    /// Local data directory (default: ~/.slimgate)
+    /// Local data directory (default: ~/.slim)
     #[arg(global = true, long, value_name = "PATH")]
     data_dir: Option<PathBuf>,
 
@@ -57,7 +57,7 @@ enum Command {
     },
     /// Start the local proxy
     Start {
-        /// Run the proxy in a detached process and write to slimgate.log
+        /// Run the proxy in a detached process and write to slim.log
         #[arg(short, long, conflicts_with = "notify_ready")]
         background: bool,
         #[arg(long, hide = true)]
@@ -93,7 +93,7 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
     },
-    /// Manage shell integration so running claude/codex automatically uses SlimGate
+    /// Manage shell integration so running claude/codex automatically uses Slim
     Shell {
         #[command(subcommand)]
         action: ShellAction,
@@ -102,7 +102,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ShellAction {
-    /// Add SlimGate shell wrappers to your shell profile (never modifies Agent settings)
+    /// Add Slim shell wrappers to your shell profile (never modifies Agent settings)
     Install {
         /// Target shell (defaults to the current platform shell)
         #[arg(long, value_enum)]
@@ -116,7 +116,7 @@ enum ShellAction {
         #[arg(long, value_name = "PATH")]
         profile: Option<PathBuf>,
     },
-    /// Remove SlimGate shell wrappers from your shell profile
+    /// Remove Slim shell wrappers from your shell profile
     Uninstall {
         /// Target shell (defaults to the current platform shell)
         #[arg(long, value_enum)]
@@ -196,8 +196,8 @@ fn chinese_help(command: clap::Command) -> clap::Command {
         .help_template("{about-with-newline}\n用法：{usage}\n\n命令：\n{subcommands}\n\n选项：\n{options}\n")
         .disable_version_flag(true)
         .arg(Arg::new("version").short('V').long("version").action(ArgAction::Version).help("显示版本"))
-        .mut_arg("config", |arg| arg.help("YAML 配置文件路径（默认 ~/.slimgate/config.yaml）"))
-        .mut_arg("data_dir", |arg| arg.help("本地数据目录（默认 ~/.slimgate）"))
+        .mut_arg("config", |arg| arg.help("YAML 配置文件路径（默认 ~/.slim/config.yaml）"))
+        .mut_arg("data_dir", |arg| arg.help("本地数据目录（默认 ~/.slim）"))
         .mut_arg("lang", |arg| arg.help("显示语言（en 或 zh-CN，默认跟随系统语言）"))
         .mut_subcommand("init", |command| {
             chinese_help_flag(command)
@@ -208,7 +208,7 @@ fn chinese_help(command: clap::Command) -> clap::Command {
         .mut_subcommand("start", |command| {
             chinese_help_flag(command)
                 .about("启动本地代理")
-                .mut_arg("background", |arg| arg.help("后台运行代理，并将日志写入 slimgate.log"))
+                .mut_arg("background", |arg| arg.help("后台运行代理，并将日志写入 slim.log"))
         })
         .mut_subcommand("status", |command| {
             chinese_help_flag(command).about("查看后台代理运行状态与今日简要统计")
@@ -240,14 +240,14 @@ fn chinese_help(command: clap::Command) -> clap::Command {
                 .help_template("{about-with-newline}\n用法：{usage}\n\n命令：\n{subcommands}\n\n选项：\n{options}\n")
                 .mut_subcommand("install", |sub| {
                     chinese_help_flag(sub)
-                        .about("写入 Shell 包装函数，之后直接输入 claude 即可自动走 SlimGate")
+                        .about("写入 Shell 包装函数，之后直接输入 claude 即可自动走 Slim")
                         .mut_arg("shell", |arg| arg.help("目标 Shell（powershell / bash / zsh）"))
                         .mut_arg("agents", |arg| arg.help("要包装的 Agent 命令，逗号分隔（默认 claude,codex）"))
                         .mut_arg("profile", |arg| arg.help("自定义要写入的 Shell 配置文件路径"))
                 })
                 .mut_subcommand("uninstall", |sub| {
                     chinese_help_flag(sub)
-                        .about("从 Shell 配置文件中移除 SlimGate 包装函数")
+                        .about("从 Shell 配置文件中移除 Slim 包装函数")
                         .mut_arg("shell", |arg| arg.help("目标 Shell（powershell / bash / zsh）"))
                         .mut_arg("profile", |arg| arg.help("自定义要清理的 Shell 配置文件路径"))
                 })
@@ -332,8 +332,8 @@ fn run_stats(
             println!(
                 "{}",
                 language.text(
-                    "No telemetry recorded yet. Start SlimGate with `slimgate wrap -- claude` or `slimgate start`.",
-                    "暂无统计数据。请运行 slimgate wrap -- claude 或 slimgate start 启动代理。",
+                    "No telemetry recorded yet. Start Slim with `slim wrap -- claude` or `slim start`.",
+                    "暂无统计数据。请运行 slim wrap -- claude 或 slim start 启动代理。",
                 )
             );
         }
@@ -371,10 +371,10 @@ fn run_shell(action: ShellAction, language: Language) -> Result<()> {
                 let hint = kind.reload_hint(first);
                 match language {
                     Language::English => println!(
-                        "Open a new terminal (or run `{hint}`) to use SlimGate automatically. Set SLIMGATE_DISABLE=1 to bypass."
+                        "Open a new terminal (or run `{hint}`) to use Slim automatically. Set SLIM_DISABLE=1 to bypass."
                     ),
                     Language::SimplifiedChinese => println!(
-                        "重开终端（或执行 `{hint}`）后即可直接输入 claude 自动走 SlimGate；临时跳过可设置 SLIMGATE_DISABLE=1。"
+                        "重开终端（或执行 `{hint}`）后即可直接输入 claude 自动走 Slim；临时跳过可设置 SLIM_DISABLE=1。"
                     ),
                 }
             }
@@ -385,15 +385,15 @@ fn run_shell(action: ShellAction, language: Language) -> Result<()> {
                 println!(
                     "{}",
                     language.text(
-                        "No SlimGate shell integration block found",
-                        "未在 Shell 配置中找到 SlimGate 集成块",
+                        "No Slim shell integration block found",
+                        "未在 Shell 配置中找到 Slim 集成块",
                     )
                 );
             } else {
                 for path in paths {
                     println!(
                         "{} {}",
-                        language.text("Removed SlimGate block from:", "已移除 Shell 集成："),
+                        language.text("Removed Slim block from:", "已移除 Shell 集成："),
                         path.display()
                     );
                 }
@@ -434,10 +434,7 @@ fn init(
                 ),
             }
             if !prompt_yes_no(
-                language.text(
-                    "Use this upstream in SlimGate?",
-                    "直接在 SlimGate 中使用该上游？",
-                ),
+                language.text("Use this upstream in Slim?", "直接在 Slim 中使用该上游？"),
                 true,
                 language,
             )? {
@@ -457,10 +454,7 @@ fn init(
                 ),
             }
             if !prompt_yes_no(
-                language.text(
-                    "Use this upstream in SlimGate?",
-                    "直接在 SlimGate 中使用该上游？",
-                ),
+                language.text("Use this upstream in Slim?", "直接在 Slim 中使用该上游？"),
                 true,
                 language,
             )? {
@@ -532,7 +526,7 @@ fn init(
     if interactive {
         let enable_shell = prompt_yes_no(
             language.text(
-                "Enable shell integration so typing `claude` / `codex` runs through SlimGate automatically?",
+                "Enable shell integration so typing `claude` / `codex` runs through Slim automatically?",
                 "是否开启终端快捷接管（仅写入 Shell 配置，不改任何 Agent 配置文件，之后直接输入 claude / codex 即可）？",
             ),
             true,
@@ -551,8 +545,8 @@ fn init(
             println!(
                 "{}",
                 language.text(
-                    "Tip: run `slimgate shell install` anytime, or use `slimgate wrap -- claude`.",
-                    "提示：后续可随时运行 slimgate shell install 开启，或直接执行 slimgate wrap -- claude。",
+                    "Tip: run `slim shell install` anytime, or use `slim wrap -- claude`.",
+                    "提示：后续可随时运行 slim shell install 开启，或直接执行 slim wrap -- claude。",
                 )
             );
         }

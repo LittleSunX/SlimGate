@@ -9,7 +9,7 @@ pub enum Language {
 
 impl Language {
     pub fn detect() -> Self {
-        if let Ok(value) = env::var("SLIMGATE_LANG")
+        if let Ok(value) = env::var("SLIM_LANG")
             && let Ok(language) = value.parse()
         {
             return language;

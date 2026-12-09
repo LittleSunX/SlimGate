@@ -1,4 +1,4 @@
-"""Compare two-turn tool-output sessions through SlimGate with compression on and off."""
+"""Compare two-turn tool-output sessions through Slim with compression on and off."""
 
 import argparse
 from contextlib import closing
@@ -102,7 +102,7 @@ def summarize_arm(rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default="slimgate")
+    parser.add_argument("--binary", default="slim")
     parser.add_argument("--base-url", required=True, help="OpenAI-compatible upstream URL")
     parser.add_argument("--key-env", help="Name of the environment variable holding the upstream key")
     parser.add_argument("--model", required=True)

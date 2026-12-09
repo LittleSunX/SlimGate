@@ -1,11 +1,11 @@
 use std::process::Command;
 
 fn help(args: &[&str], environment_language: &str) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_slimgate"))
+    let output = Command::new(env!("CARGO_BIN_EXE_slim"))
         .args(args)
-        .env("SLIMGATE_LANG", environment_language)
+        .env("SLIM_LANG", environment_language)
         .output()
-        .expect("run SlimGate help");
+        .expect("run Slim help");
     assert!(output.status.success(), "{:?}", output);
     String::from_utf8(output.stdout).expect("help output is UTF-8")
 }

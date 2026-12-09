@@ -31,7 +31,7 @@ pub const RULE_NAMES: &[&str] = &[
 ];
 
 // Change the format version when an implementation change can affect output bytes.
-const CACHE_VERSION: &str = "slimgate-compression-v3";
+const CACHE_VERSION: &str = "slim-compression-v4";
 const MAX_CACHE_VALUE_BYTES: usize = 16 * 1024;
 
 type DigestKey = [u8; 32];

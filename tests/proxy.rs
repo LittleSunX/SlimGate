@@ -12,7 +12,7 @@ use axum::response::Response;
 use axum::routing::post;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
-use slimgate::{config::Config, proxy};
+use slim::{config::Config, proxy};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -45,7 +45,7 @@ async fn models_and_large_requests_use_versioned_endpoints_and_explicit_client_a
     ))?;
     let directory = tempfile::tempdir()?;
     let runtime =
-        slimgate::proxy::Runtime::new(config.clone(), directory.path().to_owned(), None, None)?;
+        slim::proxy::Runtime::new(config.clone(), directory.path().to_owned(), None, None)?;
     let proxy = serve(runtime.app()).await;
     let client = client();
     for (auth, expected) in [(true, Some("Bearer demo-key")), (false, None)] {

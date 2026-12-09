@@ -194,7 +194,7 @@ fn validate_directory(directory: &Path) -> io::Result<()> {
 fn ledger(directory: &Path) -> io::Result<File> {
     validate_directory(directory)?;
     let path = directory.with_file_name(format!(
-        ".slimgate-{}-quota",
+        ".slim-{}-quota",
         directory.file_name().unwrap_or_default().to_string_lossy()
     ));
     match regular_metadata(&path) {
@@ -256,7 +256,7 @@ fn prune(
         let Ok(metadata) = regular_metadata(&path) else {
             continue;
         };
-        if name.starts_with(".slimgate-tmp-") && expired(&metadata, Duration::from_secs(3600)) {
+        if name.starts_with(".slim-tmp-") && expired(&metadata, Duration::from_secs(3600)) {
             let _ = fs::remove_file(&path);
         }
         if !managed_filename(name) {
@@ -325,9 +325,7 @@ fn write_entry(
     }
     // Reserve before publishing so a process crash can leave an overcount only.
     store_size(&mut lock, accounted.saturating_add(delta))?;
-    let mut file = Builder::new()
-        .prefix(".slimgate-tmp-")
-        .tempfile_in(directory)?;
+    let mut file = Builder::new().prefix(".slim-tmp-").tempfile_in(directory)?;
     write(file.as_file_mut())?;
     file.persist(path)?;
     store_size(&mut lock, projected)

@@ -192,7 +192,7 @@ impl Config {
     pub fn default_dir() -> Result<PathBuf, ConfigError> {
         env::home_dir()
             .filter(|home| !home.as_os_str().is_empty())
-            .map(|home| home.join(".slimgate"))
+            .map(|home| home.join(".slim"))
             .ok_or(ConfigError::NoHomeDirectory)
     }
 
@@ -602,9 +602,9 @@ mod tests {
 
     #[test]
     fn rejects_missing_key_and_invalid_route_reference() {
-        let yaml = format!("{MINIMAL_YAML}    api_key: '${{SLIMGATE_TEST_KEY}}'\n");
+        let yaml = format!("{MINIMAL_YAML}    api_key: '${{SLIM_TEST_KEY}}'\n");
         let error = Config::parse(&yaml, |_| None).unwrap_err();
-        assert!(error.to_string().contains("SLIMGATE_TEST_KEY"));
+        assert!(error.to_string().contains("SLIM_TEST_KEY"));
         let yaml =
             format!("{MINIMAL_YAML}routes:\n  - {{ match_model: '*', providers: [missing] }}\n");
         let error = Config::from_yaml(&yaml).unwrap_err();

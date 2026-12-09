@@ -40,8 +40,8 @@ pub fn run_session_with_language(
 ) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!(language.text(
-            "slimgate top requires an interactive terminal",
-            "slimgate top 需要交互式终端",
+            "slim top requires an interactive terminal",
+            "slim top 需要交互式终端",
         ));
     }
 
@@ -128,8 +128,8 @@ fn draw(
                 frame,
                 main,
                 language.text(
-                    "Waiting for telemetry. Start SlimGate with `slimgate start` or `slimgate wrap`.",
-                    "正在等待统计数据。请运行 slimgate start 或 slimgate wrap 启动 SlimGate。",
+                    "Waiting for telemetry. Start Slim with `slim start` or `slim wrap`.",
+                    "正在等待统计数据。请运行 slim start 或 slim wrap 启动 Slim。",
                 ),
             );
             return;
@@ -171,15 +171,12 @@ fn draw_summary(
     let title = session.map_or_else(
         || {
             language
-                .text(
-                    " SlimGate · Today (local) ",
-                    " SlimGate · 今日（本地时间） ",
-                )
+                .text(" Slim · Today (local) ", " Slim · 今日（本地时间） ")
                 .into()
         },
         |id| {
             let scope = language.text("Session (all time)", "会话累计");
-            format!(" SlimGate · {scope} {} ", safe_text(id))
+            format!(" Slim · {scope} {} ", safe_text(id))
         },
     );
     let cost = dollars(totals.cost_usd);
@@ -339,7 +336,7 @@ fn draw_recent(
 fn message(frame: &mut Frame<'_>, area: Rect, message: impl Into<String>) {
     frame.render_widget(
         Paragraph::new(Span::raw(message.into()))
-            .block(Block::bordered().title(" SlimGate "))
+            .block(Block::bordered().title(" Slim "))
             .wrap(Wrap { trim: true }),
         area,
     );
