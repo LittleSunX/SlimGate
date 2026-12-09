@@ -2,10 +2,12 @@
 /.toolchain/
 /config.yaml
 /docs/
+/AGENTS.md
 
 # Build output
 /dist/
 /coverage/
+__pycache__/
 
 # Environment variables
 .env
@@ -17,6 +19,8 @@
 
 # Editors / OS
 .idea/
+.openidea/
 .vscode/
+.zed/
 .DS_Store
 Thumbs.db
