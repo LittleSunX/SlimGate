@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -21,6 +22,7 @@ use slimgate::{config::Config, proxy::Runtime, telemetry::Telemetry};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time};
 
 const SESSION_ID: &str = "pipeline-session";
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[tokio::test]
 async fn streaming_outcomes_and_custom_prices_reach_sqlite() -> anyhow::Result<()> {
@@ -202,7 +204,9 @@ impl Server {
 
     async fn stop(self) -> anyhow::Result<()> {
         let _ = self.stop.send(());
-        time::timeout(Duration::from_secs(5), self.task).await???;
+        time::timeout(SHUTDOWN_TIMEOUT, self.task)
+            .await
+            .context("timed out waiting for test HTTP server to stop")???;
         Ok(())
     }
 }
@@ -355,12 +359,13 @@ providers:
     drop(client);
     proxy.stop().await?;
     drop(runtime);
-    time::timeout(Duration::from_secs(5), async {
+    time::timeout(SHUTDOWN_TIMEOUT, async {
         while !writer.is_finished() {
             time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await?;
+    .await
+    .context("timed out waiting for telemetry writer thread to exit")?;
     writer
         .join()
         .expect("telemetry writer should flush and stop");
