@@ -1,104 +1,340 @@
 # SlimGate
 
-SlimGate 是面向 Coding Agent 的本地 Rust HTTP 代理。它压缩历史工具输出，在 SSE 首事件前切换故障上游，并在终端显示会话用量和压缩收益。
+面向 Coding Agent 的轻量本地 Rust API 代理：在请求发往模型前确定性地压缩冗长工具输出，在流式首事件下发前自动切换故障上游，并在终端中实时展示会话用量、压缩收益与渠道健康状态。
 
-![SlimGate 看板实录，使用本地模拟数据展示压缩前后及 429 切换](media/slimgate-demo.gif)
+![SlimGate 终端实时看板](media/slimgate-demo.gif)
 
-## 适用范围
+---
 
-SlimGate 适用于底层走标准 Anthropic / OpenAI HTTP 协议，且允许自定义 `ANTHROPIC_BASE_URL` 或 `OPENAI_BASE_URL` 的 Coding Agent。是否可用取决于协议与入口地址，而不限于按量付费 API Key。
+## 为什么用 SlimGate
 
-| 接入方式 | 支持情况 | 说明 |
+AI 编程助手在执行测试、查看 `git diff`、列出目录树或读取大段命令输出时，往往会把数万字符的噪音写入对话历史，不仅迅速耗尽上下文窗口和预算，还容易在单渠道限流（`429`）或波动时中断任务。
+
+SlimGate 作为运行在 `127.0.0.1` 的本地反向代理，在不改动 Agent 本身的前提下提供三项核心能力：
+
+- **确定性工具输出压缩**：仅针对超过阈值的文本类工具输出做结构化压缩，保留失败堆栈与关键诊断信息；相同内容与规则始终产出完全一致的字节序列，维护服务端 Prompt Cache 前缀稳定，超长截断时自动保存完整原文快照供按需回读。
+- **多上游路由与首包前故障切换**：支持 `tier` 分层与平滑加权轮询（SWRR），针对 `429` 限流、`5xx`、连接失败、首包超时及 Anthropic 首事件过载在首个有效 SSE 事件透传前无缝切至备用渠道，内置冷却退避与熔断探测。
+- **本地实时看板与零正文落盘统计**：内置中英双语终端看板 `slimgate top`，实时呈现花费、预估节省 Token 与金额、缓存命中率、渠道健康状态与 P95 延迟；SQLite 仅保存请求元数据与用量指标，不记录请求或响应正文。
+
+---
+
+## 工作原理
+
+```text
+Coding Agent (Claude Code / Codex CLI / Cline / ...)
+       │  HTTP / SSE (ANTHROPIC_BASE_URL / OPENAI_BASE_URL)
+       ▼
+┌──────────────────────────────────────────────────────────┐
+│                 SlimGate (127.0.0.1:8787)                │
+│                                                          │
+│  1. 工具输出压缩引擎 ──▶ compression-cache/ & blobs/      │
+│  2. 多上游路由与容错 ──▶ SWRR / Tier / 冷却 / 30s 熔断     │
+│  3. 旁路 SSE 用量解析 ──▶ telemetry.sqlite3 (WAL)         │
+└──────────────────────────┬───────────────────────────────┘
+                           │                  ▲
+                           ▼                  │ 只读查询
+          Anthropic / OpenAI / 兼容上游    slimgate top
+```
+
+---
+
+## 适用范围与支持协议
+
+SlimGate 适用于底层走标准 Anthropic / OpenAI HTTP 协议，且允许自定义 `ANTHROPIC_BASE_URL` 或 `OPENAI_BASE_URL` 的 Coding Agent。
+
+| 接入方式 | 说明 |
+| :--- | :--- |
+| **官方 API Key**<br>✅ 完整支持 | 适用于 Anthropic / OpenAI 官方接口（Claude Code、Codex CLI API Key 模式、Cline、Cursor BYOK 等）。完整支持上下文压缩、多上游故障切换、缓存统计与内置公开费率估算。 |
+| **兼容协议 / 套餐 / 中转 / 本地模型**<br>✅ 支持 | 适用于兼容 Anthropic / OpenAI 协议的 Coding Plan、包月套餐、中转服务与本地模型。支持压缩、故障切换与延迟统计；缓存统计取决于上游返回的 usage 字段，按量付费上游可在配置中自定义 `pricing` 单价（未配置时费用显示为 `—`）。 |
+| **Claude Pro / Max 订阅（OAuth）**<br>⚠️ 受限支持 | 适用于 Claude Code 官方订阅。对官方上游开启 `forward_client_auth: true`（未设置 `ANTHROPIC_API_KEY` 时 `slimgate init` 默认开启）可透传客户端鉴权头，实现压缩省配额与统计；看板金额按官方 API 单价等价估算。如同时配置第三方备用上游，须为备用上游单独配置 `api_key`，避免透传官方 OAuth 令牌。 |
+| **封闭后端订阅**<br>❌ 不支持 | 如 Cursor Pro 默认模式、GitHub Copilot、Windsurf、Codex CLI ChatGPT 订阅默认后端等。默认走私有协议或封闭后端，不经过 `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`，仅在客户端开启 BYOK（自定义 Base URL 与 API Key）后可接入。 |
+
+### 接管端点与请求限制
+
+SlimGate 显式接管以下 5 个标准端点，接受最大 **64 MiB** 的 JSON 请求体，未命中路径返回 `404`（不提供通配透传）：
+
+| 端点 | 协议 | 说明 |
 | :--- | :--- | :--- |
-| **官方 API Key**（Anthropic / OpenAI） | 完整支持 | 支持上下文压缩、多上游故障切换、缓存读取统计与官方公开单价估算，适用于 Claude Code、Codex CLI（API Key 模式）、Cline、Cursor BYOK 等。 |
-| **兼容协议的包月套餐 / Coding Plan / 中转 / 本地模型** | 支持 | 可使用压缩、故障切换和延迟统计。缓存统计取决于上游返回的用量。按量付费的兼容上游可配置模型单价，未配置时费用显示为 `—`。 |
-| **Claude Code + Claude Pro / Max 订阅（OAuth）** | 受限支持 | 对官方上游开启 `forward_client_auth: true`（未配置 `ANTHROPIC_API_KEY` 时 `init` 默认开启）可透传客户端鉴权头，实现压缩省配额与统计；看板金额仅按官方 API 单价等价估算。若配置第三方备用上游，须为备用上游单独配置 `api_key`，避免转发官方 OAuth 令牌。 |
-| **封闭后端订阅**（Cursor Pro 默认模式、GitHub Copilot、Windsurf、Codex CLI 的 ChatGPT 订阅默认后端等） | 不支持 | 这类客户端默认使用私有协议或私有后端，不经过 `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`。仅在客户端开启 BYOK（自定义 Base URL 与 API Key）后可接入。 |
+| `POST /v1/messages` | Anthropic | 消息推理（支持 SSE 流式与非流式，压缩 `tool_result`） |
+| `POST /v1/messages/count_tokens` | Anthropic | Token 预估（应用相同压缩规则，不计入推理统计） |
+| `POST /v1/chat/completions` | OpenAI | 对话补全（支持 SSE 流式与非流式，压缩 `role: "tool"`） |
+| `POST /v1/responses` | OpenAI | Responses API（压缩 `function_call_output`、`custom_tool_call_output`、`local_shell_call_output`、`shell_call_output`） |
+| `GET /v1/models` | Anthropic / OpenAI | 模型列表查询（不计入推理统计） |
 
-当前代理仅接管 `POST /v1/messages`、`POST /v1/messages/count_tokens`、`POST /v1/chat/completions`、`POST /v1/responses` 和 `GET /v1/models` 五个路径，接受最大 64 MiB 的 JSON 请求体（Token 预估与模型列表请求独立于推理统计），不含其他路径的通用透传兜底；客户端请求其他路径会返回 `404`。
+---
 
-## 启动
+## 快速开始
 
-从源码安装需要 Rust stable 和与目标匹配的 C 编译工具链。`init` 会根据当前环境中的 `ANTHROPIC_API_KEY` 和 `OPENAI_API_KEY` 选择默认上游，并在 `~/.slimgate/config.yaml` 写入配置。已有配置会保留。
+### 安装
+
+从源码构建安装需要 **Rust stable** 与目标平台对应的 **C 编译工具链**：
 
 ```sh
 cargo install --path . --locked
+```
+
+> 项目同时通过 `cargo-dist` 与 GitHub Actions 提供 Windows、Linux（musl）和 macOS 预编译二进制包，以及 Shell、PowerShell 和 Homebrew 安装方式（详见 [构建与发布](#构建与发布)）。
+
+### 方式一：临时包裹启动（推荐）
+
+生成初始配置后，用 `slimgate wrap` 直接启动你的 Coding Agent：
+
+```sh
 slimgate init
 slimgate wrap -- claude
 ```
 
-`init --protocol anthropic`、`init --protocol openai` 和 `init --protocol both` 可以直接选择上游。`wrap` 为子进程设置 API 地址，并在子进程退出后关闭临时代理。Agent 自行处理 `Ctrl+C`，可以用它中断本轮生成。`--config <path>` 可指定配置文件，`--data-dir <path>` 可将配置、快照和数据库放在独立目录中。
+- `slimgate init` 会根据环境变量 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` 自动选择默认上游，并在 `~/.slimgate/config.yaml` 写入配置（不会覆盖已有配置）。
+- `slimgate wrap` 会启动一个本地临时端口代理、为子进程注入 `ANTHROPIC_BASE_URL` 和 `OPENAI_BASE_URL`、生成独立会话 ID（日志中可见），并在 Agent 退出时自动优雅关闭代理。
+- 前台 `Ctrl+C` 由 Agent 自身接收处理，可正常用于中断当前生成轮次。
 
-也可以用 `slimgate start` 独立启动代理，默认监听 `127.0.0.1:8787`。`slimgate start --background` 会输出监听地址和 PID，并把日志写入数据目录的 `slimgate.log`。停止后台代理时，用启动输出的 PID 执行 `kill <PID>`（POSIX）或 `Stop-Process -Id <PID>`（PowerShell）。
+### 方式二：独立常驻运行
 
-在启动 Agent 的终端中设置对应的地址。POSIX shell 使用以下命令。
+前台运行（默认监听 `127.0.0.1:8787`）：
 
 ```sh
+slimgate start
+```
+
+后台守护运行（打印监听地址与 PID，日志写入数据目录的 `slimgate.log`）：
+
+```sh
+slimgate start --background
+```
+
+在运行 Coding Agent 的终端中设置代理地址：
+
+```sh
+# POSIX shell (bash / zsh)
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
 ```
 
-PowerShell 使用以下命令。
-
 ```powershell
+# PowerShell
 $env:ANTHROPIC_BASE_URL = 'http://127.0.0.1:8787'
 $env:OPENAI_BASE_URL = 'http://127.0.0.1:8787/v1'
 ```
 
-## 多上游配置
+停止后台代理时，使用启动输出的 PID 执行 `kill <PID>`（POSIX）或 `Stop-Process -Id <PID>`（PowerShell）。
 
-**使用 DeepSeek** 时，在环境中设置 `DEEPSEEK_API_KEY`，从项目目录运行以下命令。将客户端的 OpenAI Base URL 指向 `http://127.0.0.1:8787/v1`，模型选 `deepseek-flash` 或 `deepseek-v4-pro`。
+### 打开终端看板
 
 ```sh
+# 查看今日全量统计与实时渠道状态
+slimgate top
+
+# 仅查看指定会话的累计记录（可填 wrap 日志输出的会话 ID 或自定义 x-session-id）
+slimgate top --session <SESSION_ID>
+```
+
+---
+
+## 命令行参考
+
+### 全局选项
+
+| 选项 | 说明 |
+| :--- | :--- |
+| `--config <PATH>` | 指定 YAML 配置文件路径（默认 `~/.slimgate/config.yaml`） |
+| `--data-dir <PATH>` | 指定本地数据目录，隔离快照、缓存、日志与数据库（默认 `~/.slimgate`） |
+| `--lang <en\|zh-CN>` | 指定 CLI 与看板显示语言（默认跟随系统语言，也可通过环境变量 `SLIMGATE_LANG` 设置） |
+
+### 子命令
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `slimgate init [--protocol anthropic\|openai\|both]` | 交互式或非交互式生成官方上游初始配置 |
+| `slimgate start [-b\|--background]` | 前台或后台启动本地代理服务 |
+| `slimgate wrap -- <COMMAND> [ARGS...]` | 启动临时代理并自动注入 API 地址运行指定 Agent |
+| `slimgate top [--session <ID>]` | 打开实时终端监控看板 |
+
+---
+
+## 上下文压缩
+
+SlimGate 只处理工具返回中的文本内容，不改动系统提示词、用户输入、模型回复及图片等非文本块。
+
+- **触发条件**：默认仅当单段工具输出文本超过 `min_chars`（默认 `2,000` 个 Unicode 字符）时触发压缩管道。
+- **确定性与缓存**：压缩结果由「规则列表签名 + 原文 SHA-256 + 工具调用 ID」共同决定，内存 LRU（128 项）配合磁盘 `compression-cache/` 复用，确保多轮对话回放历史工具输出时文本字节完全一致，避免破坏上游 Prompt Cache。
+- **按需可回溯**：当所有结构化规则执行后文本仍超长并触发 `head_tail_truncate` 时，完整原文会落盘至 `blobs/`，并在省略标记中附上绝对文件路径，方便 Agent 在需要细节时直接读取原文件。若快照目录达到容量上限导致无法落盘，SlimGate 会自动跳过截断以防止丢失信息。
+
+### 内置压缩规则
+
+默认按以下顺序依次执行，可在 `compression.rules` 中自由裁剪或调整：
+
+| 规则名称 | 作用说明 |
+| :--- | :--- |
+| `strip_ansi` | 去除终端 ANSI 转义序列、回车覆写进度条噪音与多余连续空行 |
+| `collapse_test_pass` | 折叠 `cargo test` / `pytest` / `go test` / `jest` 等测试输出中的通过用例，保留失败详情与摘要 |
+| `filter_lockfile_diff` | 在 `git diff` 中省略 `package-lock.json`、`pnpm-lock.yaml`、`yarn.lock`、`Cargo.lock`、`poetry.lock`、`uv.lock`、`go.sum` 等常见 lockfile 变更内容 |
+| `collapse_repeated_lines` | 将连续重复出现的日志行折叠为单行加重复次数标记 |
+| `filter_directory_tree` | 在 Unix / Windows 目录树输出中省略 `node_modules`、`target`、`.git` 下的子树条目，保留顶层目录节点 |
+| `truncate_json_array` | 对长度 ≥ 10 且元素结构一致的同质 JSON 数组保留首 3 项与尾 3 项（自动跳过含 `error`/`errors` 字段的对象数组） |
+| `head_tail_truncate` | 兜底首尾截断（保留头尾各 40% 字符），并在标记中附上 `blobs/` 原文快照路径 |
+
+可通过 `compression.enabled: false` 关闭全局压缩，或通过 `compression.save_overflow_blobs: false` 关闭原文落盘。
+
+---
+
+## 多上游路由与配置
+
+完整示例见 [config.example.yaml](config.example.yaml)。配置文件保存后会自动**热重载**生效（修改 `server.listen` 需重启进程）。
+
+### 配置结构速览
+
+```yaml
+server:
+  listen: "127.0.0.1:8787"
+  first_byte_timeout: "15s"
+
+compression:
+  enabled: true
+  min_chars: 2000
+  save_overflow_blobs: true
+  rules:
+    - strip_ansi
+    - collapse_test_pass
+    - filter_lockfile_diff
+    - collapse_repeated_lines
+    - filter_directory_tree
+    - truncate_json_array
+    - head_tail_truncate
+
+storage:
+  blob_max_bytes: 1073741824       # 1 GiB
+  blob_retention_days: 30
+  cache_max_bytes: 134217728       # 128 MiB
+  cache_retention_days: 7
+  telemetry_retention_days: 30
+  telemetry_max_rows: 100000
+
+providers:
+  - name: anthropic-main
+    protocol: anthropic
+    base_url: "https://api.anthropic.com"
+    api_key: "${ANTHROPIC_API_KEY}"
+    weight: 10
+    tier: 1
+
+  - name: openrouter-backup
+    protocol: anthropic
+    base_url: "https://openrouter.ai/api"
+    api_key: "${OPENROUTER_API_KEY}"
+    weight: 5
+    tier: 2
+    model_map:
+      "claude-sonnet-4-6": "anthropic/claude-sonnet-4.6"
+
+routes:
+  - match_model: "claude-*"
+    strategy: swrr_with_fallback
+    providers: [anthropic-main, openrouter-backup]
+```
+
+### 路由、鉴权与容错机制
+
+- **路由匹配与调度**：按 `routes` 声明顺序匹配 `match_model`（支持 `*` 通配符），先选出与当前请求协议一致的上游，再按 `tier` 从小到大分层、同层内按 `weight` 做平滑加权轮询（SWRR）。省略 `routes` 时，所有同协议上游自动参与调度。
+- **模型名映射与路径拼接**：`model_map` 可在转发前重写上游模型名；`base_url` 已包含版本路径段（如 `/v1beta/openai`、`/api/paas/v4`）时直接追加接口路径，也可通过 `append_v1: true/false` 显式控制是否补 `/v1`。
+- **凭据隔离**：每个上游支持通过 `api_key: '${ENV_VAR}'` 绑定独立密钥；设置 `forward_client_auth: true` 时透传客户端的 `Authorization` 与 `x-api-key` 请求头。
+- **首包前故障切换与熔断**：
+  - `first_byte_timeout` 覆盖单次上游尝试的连接、响应头以及首个有效 SSE 事件。
+  - `429` 按 `Retry-After` 冷却（上限 15 分钟），缺失有效头时依次退避 `15s` → `30s` → `60s`。
+  - 连续 3 次 `5xx`、连接失败或首包超时触发 **30 秒熔断**，到期后放行单个请求做半开探测。
+  - Anthropic SSE 首事件返回过载或可重试错误时同样触发切换；一旦首个有效事件转发给客户端，该流锁定当前上游不再重发。
+- **大请求背压保护**：最多同时处理 4 个大请求（正文 ≥ 64 KiB）；分块传输（`Transfer-Encoding: chunked`）请求在读完正文后若小于 64 KiB 会立即释放大请求名额。名额耗尽时返回 `503` 与 `Retry-After: 1`，已知长度的小请求不受影响。
+
+### DeepSeek 接入示例
+
+仓库内置了开箱即用的 [config.deepseek.yaml](config.deepseek.yaml)（含按模型配置的每百万 Token 美元单价，可按低峰或合同价自行调整）：
+
+```sh
+export DEEPSEEK_API_KEY=sk-...
 slimgate --config config.deepseek.yaml start
 ```
 
-示例中的 `providers[].pricing` 按模型填写每百万文本 Token 的美元单价。`input` 为缓存未命中输入，`cached_input` 为缓存命中输入，`output` 为输出。示例固定使用 2026-12-02 的高峰费率，低峰或合同定价可自行调整。[DeepSeek 示例](config.deepseek.yaml) · [官方价格表](https://api-docs.deepseek.com/quick_start/pricing/)
+将客户端的 `OPENAI_BASE_URL` 指向 `http://127.0.0.1:8787/v1`，模型选择 `deepseek-flash` 或 `deepseek-v4-pro` 即可接入。
 
-参考 [config.example.yaml](config.example.yaml) 配置上游、权重和模型映射。代理先按请求协议选择匹配的模型路由，再在同一优先级内按权重调度。`tier` 越小优先级越高。省略 `routes` 时，所有同协议上游参与调度。混合协议的路由会显示警告，故障切换在请求所属协议内进行。配置保存后自动热重载，监听地址在重启后生效。
+---
 
-`base_url` 含 `/v1beta/openai`、`/api/paas/v4` 等版本段时，代理直接追加接口路径。设 `append_v1: false` 可在任何基地址上使用 `/responses` 等无版本后缀，设为 `true` 则显式追加 `/v1` 和接口路径。
+## 终端看板与统计
 
-每个上游可以通过 `api_key: '${ENV_VAR}'` 使用独立的凭据。设置 `forward_client_auth: true` 可以将客户端的 `Authorization` 和 `x-api-key` 转交给该上游。`init` 在对应 API Key 环境变量为空时，为所选的官方上游启用此选项。
+运行 `slimgate top` 可实时查看三个区域（每秒刷新，支持代理退出后离线复盘）：
 
-代理对每个上游尝试使用一个 `first_byte_timeout`，覆盖连接、响应头及首个有效 SSE 事件。429 按 `Retry-After` 冷却，上限为 15 分钟，缺少有效响应头时依次退避 15、30、60 秒。Anthropic SSE 的首事件为可重试错误时也会切换。连续三次 5xx 或连接失败会触发 30 秒熔断，随后允许单个请求探测。首事件一经转发，后续响应持续从同一上游读取。
+1. **汇总栏**：当日（或 `--session` 指定会话累计）花费、上游请求次数、缺价用量计数、压缩字节缩减比与预估节省 Token/金额、缓存读取命中率。
+2. **渠道状态表**：各上游实时健康状态（正常 / 冷却 / 熔断 / 探测；离线渠道显示 `—`）、尝试次数、错误率与 P95 响应延迟。
+3. **最近请求列表**：展示时间、渠道、模型、延迟、压缩收益以及状态标记（区分成功、上游失败与客户端取消；客户端取消计入请求总数，但不拉低渠道错误率与 P95 延迟）。
 
-## 压缩和统计
+### 看板快捷键与计费规则
 
-代理最多同时接收和准备 4 个大请求（正文至少 64 KiB 或长度未知），名额保留到首个可转发响应。名额用完会返回 HTTP 503 和 `Retry-After: 1`。已知长度的小请求可同时通过。
+- **快捷键**：按 `L` 实时切换简体中文 / 英文，按 `Q` 或 `Ctrl+C` 退出。
+- **会话追踪**：`slimgate wrap` 会自动绑定会话 ID；直连 `slimgate start` 的客户端可通过 `x-session-id` 请求头归类会话。
+- **费用估算**：优先使用上游配置中的 `providers[].pricing`（`input`、`cached_input`、`output`，单位：美元 / 百万文本 Token），官方上游自动回退到内置公开费率表。缺少 usage 或定价信息时显示 `—`。OpenAI Chat Completions 流式场景需客户端在请求中开启 `stream_options.include_usage` 以获取用量。
 
-默认处理超过 2,000 个字符的文本类工具输出。启用的规则和原文共同决定压缩结果，重复发送同一历史片段时会复用相同文本。压缩文本缓存在数据目录的 `compression-cache/`。超限截断会把完整原文保存到 `blobs/`，并在压缩文本中附上路径。可通过 `compression.enabled` 关闭压缩，或通过 `compression.save_overflow_blobs` 控制原文落盘。
+---
 
-默认保留快照 30 天，容量预算 1 GiB。快照预算用完时，仍需要保留原文的工具输出会跳过截断。压缩缓存默认最多 128 MiB、保留 7 天。统计默认保留 30 天与最多 10 万行。可在 `storage` 段调整。
+## 本地数据与隐私
 
-运行 `slimgate top` 查看 SQLite 中的当日花费、压缩收益、上游 P95 延迟和最近请求。代理退出后，今日上游指标仍可复盘，离线渠道的实时状态显示为 `—`。`slimgate top --session <id>` 按会话查看记录。通过 `wrap` 启动时会在日志中显示会话 ID，直接接入的客户端也可提供 `x-session-id` 请求头。
+所有运行数据默认存放在 `~/.slimgate/`（可通过 `--data-dir` 覆盖），Unix 系统下目录权限为 `0700`、配置文件为 `0600`：
 
-命令行和看板支持简体中文与英文。默认根据系统或终端语言选择，可用 `slimgate --lang zh-CN top` 或 `slimgate --lang en top` 指定，也可设置环境变量 `SLIMGATE_LANG`。看板内按 `l` 即可切换语言。
+```text
+~/.slimgate/
+├── config.yaml         # 主配置文件（支持保存热重载）
+├── telemetry.sqlite3   # SQLite (WAL) 用量与延迟统计（默认保留 30 天 / 10 万行）
+├── compression-cache/  # 压缩结果内容寻址缓存（默认上限 128 MiB / 保留 7 天）
+├── blobs/              # 超长截断时的原文快照（默认上限 1 GiB / 保留 30 天）
+└── slimgate.log        # 后台模式运行日志
+```
 
-看板的最近请求会标记客户端取消和上游失败。首个 SSE 事件之后的错误、缺少协议结束事件的上游断流均记为失败。取消计入请求数，计算渠道错误率和 P95 时排除。
+- **纯本地代理**：除转发给你显式配置的上游外，SlimGate 不向任何外部服务发送遥测数据。
+- **不存对话正文**：`telemetry.sqlite3` 仅记录时间戳、渠道、模型、状态码、延迟、字节数与 Token/费用统计，不保存 Prompt 或模型回复文本。
 
-费用按上游返回的 usage 和模型单价估算，优先使用渠道配置的价格，官方渠道可回退到内置价格。缺少用量、单价或匹配计费方式时显示 `—`。预计节省的 Token 取字节差除以 4，节省金额按请求的实际输入价格组合折算。OpenAI Chat Completions 的流式 usage 由客户端通过 `stream_options.include_usage` 请求。
+---
 
-## 验证
+## 基准与验证
+
+### 实测指标
+
+| 指标 | 结果 | 说明 |
+| :--- | :--- | :--- |
+| 工具输出字节缩减 | **92.19%** | 22 份项目开发命令日志：471,078 字节 → 36,788 字节 |
+| 代理附加延迟（P95） | **1.12 ms** | 本地热缓存下代理与直连交替测试（100 对请求） |
+| 内存占用（空闲工作集） | **~9.3 MiB** | Windows 平台测量 |
+
+### 运行测试与本地基准
 
 ```sh
+# 单元测试与端到端集成测试（协议转发、429 冷却、5xx 熔断、慢首包、压缩、usage 统计、热重载）
 cargo test --locked
+
+# 采集当前工作区开发命令日志并运行压缩基准
 python benches/collect_logs.py
 cargo bench --locked --bench compression
 ```
 
-测试使用本地模拟上游，覆盖协议转发、限流冷却、5xx、慢首包、工具输出压缩和 usage 旁路统计。基准采集当前工作区的开发命令输出，报告工具文本字节缩减、输出一致性及压缩阶段的冷、热缓存延迟。
+### 会话对照评测
 
-本次 Windows 测量中，22 份项目开发输出从 471,078 字节减至 36,788 字节，缩减 92.19%。对本地模拟上游交替执行 100 对热缓存请求时，带代理与直连的延迟差 P95 为 1.12 ms。空闲工作集约 9.3 MiB。真实供应商侧的 Prompt Cache 命中率需要联调验证。
-
-**验证实际 Token 用量**可运行下面的对照评测。默认向指定的 Chat Completions 上游发起 8 次推理，交替运行开启和关闭压缩的双轮会话。每组使用独立的缓存前缀。JSON 报告列出上游返回的输入、输出及缓存 Token，按指定单价计算的费用差，以及从同一份工具日志中提取错误码和文件位置的正确率。任一答案不匹配时退出码为 1。
+`benches/compare_sessions.py` 可针对任意 OpenAI Chat Completions 兼容上游自动交替运行开启与关闭压缩的双轮会话，输出 JSON 格式的真实输入/输出/缓存 Token、费用差及任务答案校验结果（任一答案不匹配时退出码为 `1`）：
 
 ```sh
-python benches/compare_sessions.py --base-url https://api.deepseek.com --key-env DEEPSEEK_API_KEY --model deepseek-flash --rates 0.30 0.006 1.20
+python benches/compare_sessions.py \
+  --base-url https://api.deepseek.com \
+  --key-env DEEPSEEK_API_KEY \
+  --model deepseek-flash \
+  --rates 0.30 0.006 1.20
 ```
 
-`--binary` 可指定本地构建的 SlimGate。要回放自己的会话，使用 `--fixture session.json` 传入 JSON 数组，每项的 `request` 是一轮完整的 Chat Completions 请求，`expected` 是预期回复文本。每对实验会将这些请求发送到指定上游两遍，`--pairs 1` 可只跑一对。报告中的 `null` 表示上游未提供对应数据或没有可用单价。
+- `--binary <PATH>`：指定本地构建的 `slimgate` 可执行文件。
+- `--fixture <session.json>`：传入自定义会话 JSON 数组（每项包含完整的 `request` 与预期回复 `expected`）进行回放对照。
+- `--pairs <N>`：控制实验对照对数（默认 `2`，共 8 次推理；设为 `1` 可只跑一对）。
 
-## 发布
+---
 
-`dist-workspace.toml` 和 GitHub Actions 工作流定义了 Windows、Linux musl、macOS 安装包，以及 Shell、PowerShell 安装脚本和 Homebrew Formula。仓库地址已写入 `Cargo.toml`，推送版本标签可触发发布流程。
+## 构建与发布
+
+项目使用 [dist-workspace.toml](dist-workspace.toml) 与 GitHub Actions（`.github/workflows/check.yml`、`.github/workflows/release.yml`）管理持续集成与多平台发布，支持以下目标架构及安装渠道：
+
+- **目标平台**：`x86_64-pc-windows-msvc`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`x86_64-apple-darwin`、`aarch64-apple-darwin`
+- **分发方式**：压缩包、Shell 安装脚本、PowerShell 安装脚本与 Homebrew Formula
+
+推送版本标签（如 `v0.1.0`）即可自动触发 Release 构建与发布流程。
