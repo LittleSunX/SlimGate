@@ -3,6 +3,7 @@ name = "slimgate"
 version = "0.1.0"
 edition = "2024"
 description = "A local reverse proxy for coding agent APIs"
+license = "MIT"
 repository = "https://github.com/LittleSunX/SlimGate"
 
 [dependencies]
