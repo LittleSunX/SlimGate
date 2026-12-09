@@ -308,6 +308,190 @@ async fn wrap_resolves_claude_shim_and_passes_temporary_settings_file() -> anyho
     Ok(())
 }
 
+#[tokio::test]
+async fn background_status_stop_and_stats_lifecycle() -> anyhow::Result<()> {
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_address = upstream.local_addr()?;
+    tokio::spawn(async move {
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async move {
+                Json(serde_json::json!({
+                    "id": "chatcmpl-1",
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 20}
+                }))
+            }),
+        );
+        axum::serve(upstream, router).await.unwrap();
+    });
+
+    let scratch = tempfile::tempdir()?;
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir)?;
+    fs::write(
+        data_dir.join("config.yaml"),
+        configuration(upstream_address, "gpt-5.4"),
+    )?;
+
+    let started = timeout(
+        STARTUP_TIMEOUT,
+        cli(&data_dir).args(["start", "--background"]).output(),
+    )
+    .await??;
+    assert!(
+        started.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let ready = String::from_utf8_lossy(&started.stdout);
+    let (_, details) = ready
+        .split_once("SlimGate is listening at ")
+        .ok_or_else(|| anyhow::anyhow!("missing readiness line: {ready:?}"))?;
+    let (address, pid) = details
+        .split_once(" (PID ")
+        .ok_or_else(|| anyhow::anyhow!("missing address and PID: {ready:?}"))?;
+    let _guard = Daemon(pid.split(')').next().unwrap_or_default().parse()?);
+    let address: SocketAddr = address.parse()?;
+
+    let status_running = timeout(STARTUP_TIMEOUT, cli(&data_dir).arg("status").output()).await??;
+    assert!(status_running.status.success());
+    let running_text = String::from_utf8_lossy(&status_running.stdout);
+    assert!(
+        running_text.contains("SlimGate is running at"),
+        "{running_text}"
+    );
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    client
+        .post(format!("http://{address}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"test-model"}"#)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let stats = cli(&data_dir).args(["stats", "--json"]).output().await?;
+            if stats.status.success()
+                && let Ok(parsed) = serde_json::from_slice::<Value>(&stats.stdout)
+                && parsed["attempts"].as_u64().unwrap_or(0) >= 1
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+
+    let stopped = timeout(STARTUP_TIMEOUT, cli(&data_dir).arg("stop").output()).await??;
+    assert!(
+        stopped.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&stopped.stdout).contains("Stopped SlimGate"),
+        "{}",
+        String::from_utf8_lossy(&stopped.stdout)
+    );
+
+    let status_stopped = timeout(STARTUP_TIMEOUT, cli(&data_dir).arg("status").output()).await??;
+    assert!(status_stopped.status.success());
+    assert!(
+        String::from_utf8_lossy(&status_stopped.stdout).contains("SlimGate is not running"),
+        "{}",
+        String::from_utf8_lossy(&status_stopped.stdout)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shell_install_and_uninstall_preserve_existing_profile() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let profile = dir.path().join(".zshrc");
+    let original = "export EDITOR=vim\n";
+    fs::write(&profile, original)?;
+
+    let installed = timeout(
+        STARTUP_TIMEOUT,
+        cli(dir.path())
+            .args(["shell", "install", "--shell", "zsh", "--agents", "claude"])
+            .arg("--profile")
+            .arg(&profile)
+            .output(),
+    )
+    .await??;
+    assert!(installed.status.success(), "{installed:?}");
+    let after_install = fs::read_to_string(&profile)?;
+    assert!(after_install.starts_with(original));
+    assert!(after_install.contains("slimgate wrap -- claude"));
+
+    let uninstalled = timeout(
+        STARTUP_TIMEOUT,
+        cli(dir.path())
+            .args(["shell", "uninstall", "--shell", "zsh"])
+            .arg("--profile")
+            .arg(&profile)
+            .output(),
+    )
+    .await??;
+    assert!(uninstalled.status.success(), "{uninstalled:?}");
+    assert_eq!(fs::read_to_string(&profile)?, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrap_disable_env_runs_command_directly_without_config() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let marker = dir.path().join("direct.txt");
+    let script = dir.path().join(if cfg!(windows) {
+        "direct.cmd"
+    } else {
+        "direct.sh"
+    });
+    #[cfg(windows)]
+    fs::write(
+        &script,
+        format!(
+            "@echo off\r\necho ok> \"{}\"\r\nexit /b 0\r\n",
+            marker.display()
+        ),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            &script,
+            format!("#!/bin/sh\necho ok > '{}'\n", marker.display()),
+        )?;
+        let mut perms = fs::metadata(&script)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms)?;
+    }
+    let output = timeout(
+        STARTUP_TIMEOUT,
+        cli(dir.path())
+            .env("SLIMGATE_DISABLE", "1")
+            .args(["wrap", "--"])
+            .arg(&script)
+            .output(),
+    )
+    .await??;
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(marker.is_file());
+    Ok(())
+}
+
 async fn wait_for_file(path: &Path) -> Result<(), tokio::time::error::Elapsed> {
     timeout(STARTUP_TIMEOUT, async {
         while !path.is_file() {

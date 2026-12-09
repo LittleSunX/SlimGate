@@ -85,19 +85,22 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/LittleSunX/SlimGat
 cargo install --path . --locked
 ```
 
-### 方式一：临时包裹启动（推荐，零修改客户端配置）
+### 方式一：一键向导 + 终端无感接管（推荐，不改客户端配置）
 
-生成初始配置后，用 `slimgate wrap` 直接启动你的 Coding Agent：
+首次安装后只需运行一次 `slimgate init`，一路回车即可完成初始化：
 
 ```sh
 slimgate init
-slimgate wrap -- claude
 ```
 
-- `slimgate init` 会根据环境变量 `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` 自动选择默认上游，并在 `~/.slimgate/config.yaml` 写入配置（不会覆盖已有配置）。
-- `slimgate wrap` 会启动一个本地临时端口代理、为子进程注入 `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` 与本地回环 `NO_PROXY`、生成独立会话 ID（日志中可见），并在 Agent 退出时自动优雅关闭代理；Windows 下自动解析 npm 安装的 `.cmd` / `.bat` 命令封装。
-- 包裹 `claude` 时，`slimgate wrap` 会自动通过临时 `--settings` 文件在当次会话覆盖 `ANTHROPIC_BASE_URL`（退出自动清理），**不修改 `~/.claude/settings.json`**，即使原配置中已固定了第三方中转或 DeepSeek 地址也能无侵入接管。
-- 前台 `Ctrl+C` 由 Agent 自身接收处理，可正常用于中断当前生成轮次。
+- **自动识别现有上游**：`slimgate init` 会只读检测 `~/.claude/settings.json` 与当前环境变量中的上游地址（绝不修改原文件），若检测到 DeepSeek 等已知上游还会自动附带参考单价，无需手改 YAML。
+- **终端一键接管**：向导最后可选择开启 Shell 集成（也可随时手动执行 `slimgate shell install`，卸载执行 `slimgate shell uninstall`）。开启后重开终端，**平时照常直接输入 `claude` 或 `codex`** 即可自动走 SlimGate，完全不改动 `~/.claude/settings.json`；临时想绕过代理时设置 `SLIMGATE_DISABLE=1` 即可。
+- **手动单次包裹**：若不开启 Shell 集成，也可以直接运行：
+  ```sh
+  slimgate wrap -- claude
+  ```
+- **退出自动战报**：通过 `wrap`（或 Shell 集成）退出 Agent 时，终端末尾会自动打印一行本次会话的请求数、压缩节省 Token、缓存命中率与预估花费，无需另开监控窗口。
+- `slimgate wrap` 会自动注入 `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` 与本地回环 `NO_PROXY`，Windows 下自动解析 npm 安装的 `.cmd` / `.bat` 命令封装；包裹 `claude` 时通过临时 `--settings` 文件在当次会话覆盖入口地址（退出自动清理），前台 `Ctrl+C` 由 Agent 自身接收处理。
 
 ### 方式二：独立常驻运行
 
@@ -107,10 +110,12 @@ slimgate wrap -- claude
 slimgate start
 ```
 
-后台守护运行（打印监听地址与 PID，日志写入数据目录的 `slimgate.log`）：
+后台守护运行与启停管理（日志写入数据目录的 `slimgate.log`）：
 
 ```sh
-slimgate start --background
+slimgate start --background   # 后台启动
+slimgate status               # 查看后台状态与今日简要统计
+slimgate stop                 # 一键停止后台代理
 ```
 
 在运行 Coding Agent 的终端中设置代理地址：
@@ -127,12 +132,14 @@ $env:ANTHROPIC_BASE_URL = 'http://127.0.0.1:8787'
 $env:OPENAI_BASE_URL = 'http://127.0.0.1:8787/v1'
 ```
 
-停止后台代理时，使用启动输出的 PID 执行 `kill <PID>`（POSIX）或 `Stop-Process -Id <PID>`（PowerShell）。
-
-### 打开终端看板
+### 查看统计与实时看板
 
 ```sh
-# 查看今日全量统计与实时渠道状态
+# 一行命令快速查看今日 / 近 7 天统计（不占满屏，支持 --json）
+slimgate stats
+slimgate stats --days 7
+
+# 打开全屏实时终端看板
 slimgate top
 
 # 仅查看指定会话的累计记录（可填 wrap 日志输出的会话 ID 或自定义 x-session-id）
@@ -155,10 +162,14 @@ slimgate top --session <SESSION_ID>
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `slimgate init [--protocol anthropic\|openai\|both]` | 交互式或非交互式生成官方上游初始配置 |
+| `slimgate init [--protocol anthropic\|openai\|both] [--force]` | 生成初始配置（自动只读识别现有上游与常见定价，交互模式可选开启 Shell 集成） |
 | `slimgate start [-b\|--background]` | 前台或后台启动本地代理服务 |
-| `slimgate wrap -- <COMMAND> [ARGS...]` | 启动临时代理并自动注入 API 地址运行指定 Agent |
+| `slimgate status` | 查看后台代理运行状态与今日简要统计 |
+| `slimgate stop` | 一键停止正在后台运行的代理 |
+| `slimgate stats [--days N\|--session ID] [--json]` | 快速打印今日、近 N 天或指定会话的费用、压缩与缓存统计 |
+| `slimgate wrap -- <COMMAND> [ARGS...]` | 启动临时代理并自动注入 API 地址运行指定 Agent，退出打印会话小结 |
 | `slimgate top [--session <ID>]` | 打开实时终端监控看板 |
+| `slimgate shell <install\|uninstall\|print>` | 安装、卸载或预览 PowerShell / Bash / Zsh 快捷包装函数 |
 
 ---
 

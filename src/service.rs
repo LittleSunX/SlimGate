@@ -12,8 +12,17 @@ use std::{
 use anyhow::{Context, Result, bail};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use slimgate::{config::Config, locale::Language, proxy::Runtime, telemetry::Telemetry};
+use slimgate::{
+    config::Config,
+    locale::Language,
+    proxy::Runtime,
+    telemetry::{
+        Telemetry,
+        stats::{StatsScope, format_one_line_summary, read_stats},
+    },
+};
 use tempfile::TempPath;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -28,6 +37,16 @@ pub fn db_path(data_dir: &Path) -> PathBuf {
     data_dir.join("telemetry.sqlite3")
 }
 
+fn pid_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("slimgate.pid")
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct PidRecord {
+    pid: u32,
+    listen: SocketAddr,
+}
+
 struct Service {
     address: SocketAddr,
     language: Language,
@@ -38,6 +57,7 @@ struct Service {
     telemetry: Telemetry,
     instance: String,
     writer: std::thread::JoinHandle<()>,
+    pid_file: Option<PathBuf>,
 }
 
 impl Service {
@@ -139,6 +159,21 @@ impl Service {
                 })
                 .await
         });
+        let pid_file = if session.is_none() {
+            let record = PidRecord {
+                pid: std::process::id(),
+                listen: address,
+            };
+            let path = pid_path(data_dir);
+            if let Err(error) = write_pid_record(&path, &record) {
+                tracing::warn!(%error, "Could not write SlimGate PID file");
+                None
+            } else {
+                Some(path)
+            }
+        } else {
+            None
+        };
         tracing::info!(listen = %address, session = session.as_deref(), "{}", language.text("SlimGate is listening", "SlimGate 正在监听"));
         Ok(Self {
             address,
@@ -150,6 +185,7 @@ impl Service {
             telemetry,
             instance,
             writer,
+            pid_file,
         })
     }
 
@@ -163,6 +199,7 @@ impl Service {
             telemetry,
             instance,
             writer,
+            pid_file,
             ..
         } = self;
         if let Some(reload) = reload {
@@ -200,6 +237,9 @@ impl Service {
                 "统计写入线程意外退出"
             )
         );
+        if let Some(path) = pid_file {
+            remove_own_pid_record(&path, std::process::id());
+        }
         if let Some(result) = served {
             result??;
         }
@@ -434,6 +474,19 @@ pub async fn foreground(
 
 pub async fn background(path: &Path, data_dir: &Path, language: Language) -> Result<()> {
     create_data_dir(data_dir, language)?;
+    if let Some(active) = active_daemon(data_dir).await {
+        match language {
+            Language::English => println!(
+                "SlimGate is already running at {} (PID {})",
+                active.listen, active.pid
+            ),
+            Language::SimplifiedChinese => println!(
+                "SlimGate 已在后台运行，监听 {}（PID {}）",
+                active.listen, active.pid
+            ),
+        }
+        return Ok(());
+    }
     let log_path = data_dir.join("slimgate.log");
     let log = fs::OpenOptions::new()
         .create(true)
@@ -543,6 +596,202 @@ fn detach(command: &mut std::process::Command) -> io::Result<()> {
     Ok(())
 }
 
+pub async fn status(data_dir: &Path, language: Language) -> Result<()> {
+    match active_daemon(data_dir).await {
+        Some(active) => match language {
+            Language::English => {
+                println!(
+                    "SlimGate is running at {} (PID {})",
+                    active.listen, active.pid
+                );
+            }
+            Language::SimplifiedChinese => {
+                println!(
+                    "SlimGate 运行中 · 监听 {} · PID {}",
+                    active.listen, active.pid
+                );
+            }
+        },
+        None => match language {
+            Language::English => println!(
+                "SlimGate is not running (run 'slimgate start -b' or 'slimgate wrap -- claude')"
+            ),
+            Language::SimplifiedChinese => println!(
+                "SlimGate 未在后台运行（可运行 slimgate start -b 启动，或直接用 slimgate wrap -- claude）"
+            ),
+        },
+    }
+    if let Ok(Some(summary)) = read_stats(&db_path(data_dir), &StatsScope::Days(1))
+        && summary.attempts > 0
+    {
+        match language {
+            Language::English => println!(
+                "Today: {} requests · ~{} tokens saved",
+                summary.attempts, summary.estimated_tokens_saved
+            ),
+            Language::SimplifiedChinese => println!(
+                "今日统计：{} 次请求 · 预计节省约 {} tokens",
+                summary.attempts, summary.estimated_tokens_saved
+            ),
+        }
+    }
+    Ok(())
+}
+
+pub async fn stop(data_dir: &Path, language: Language) -> Result<()> {
+    let Some(active) = active_daemon(data_dir).await else {
+        println!(
+            "{}",
+            language.text("SlimGate is not running", "SlimGate 未在运行")
+        );
+        return Ok(());
+    };
+    terminate_daemon(active.pid, active.listen, language).await?;
+    remove_own_pid_record(&pid_path(data_dir), active.pid);
+    match language {
+        Language::English => println!("Stopped SlimGate (PID {})", active.pid),
+        Language::SimplifiedChinese => println!("已停止 SlimGate（PID {}）", active.pid),
+    }
+    Ok(())
+}
+
+fn write_pid_record(path: &Path, record: &PidRecord) -> Result<()> {
+    let mut temp = tempfile::Builder::new()
+        .prefix("slimgate-pid-")
+        .tempfile_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    serde_json::to_writer(&mut temp, record)?;
+    temp.flush()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn read_pid_record(path: &Path) -> Option<PidRecord> {
+    let content = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+fn remove_own_pid_record(path: &Path, pid: u32) {
+    if read_pid_record(path).is_some_and(|record| record.pid == pid) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+async fn active_daemon(data_dir: &Path) -> Option<PidRecord> {
+    let path = pid_path(data_dir);
+    let record = read_pid_record(&path)?;
+    if is_pid_running(record.pid) && is_listening(record.listen).await {
+        return Some(record);
+    }
+    let _ = fs::remove_file(&path);
+    None
+}
+
+async fn is_listening(address: SocketAddr) -> bool {
+    let probe = match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port())
+        }
+        IpAddr::V6(ip) if ip.is_unspecified() => {
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), address.port())
+        }
+        _ => address,
+    };
+    matches!(
+        timeout(
+            Duration::from_millis(250),
+            tokio::net::TcpStream::connect(probe)
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+#[cfg(unix)]
+fn is_pid_running(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // kill(pid, 0) checks process existence without sending a signal.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn is_pid_running(pid: u32) -> bool {
+    let Ok(output) = std::process::Command::new("tasklist.exe")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+    text.contains(&format!("\"{pid}\"")) && text.contains("slimgate")
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_pid_running(_pid: u32) -> bool {
+    true
+}
+
+#[cfg(unix)]
+async fn terminate_daemon(pid: u32, address: SocketAddr, language: Language) -> Result<()> {
+    let pid_t = libc::pid_t::try_from(pid)
+        .context(language.text("Invalid PID in slimgate.pid", "slimgate.pid 中的 PID 无效"))?;
+    // The PID was verified to be listening on SlimGate's configured socket.
+    if unsafe { libc::kill(pid_t, libc::SIGTERM) } != 0
+        && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    {
+        return Err(io::Error::last_os_error())
+            .context(language.text("Could not stop SlimGate", "无法停止 SlimGate"));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if !is_pid_running(pid) && !is_listening(address).await {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    unsafe {
+        libc::kill(pid_t, libc::SIGKILL);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn terminate_daemon(pid: u32, address: SocketAddr, language: Language) -> Result<()> {
+    let status = Command::new("taskkill.exe")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .context(language.text("Could not run taskkill", "无法执行 taskkill"))?;
+    if !status.success() && is_pid_running(pid) {
+        bail!(
+            "{} (PID {pid})",
+            language.text("Could not stop SlimGate", "无法停止 SlimGate")
+        );
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if !is_listening(address).await {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn terminate_daemon(_pid: u32, _address: SocketAddr, language: Language) -> Result<()> {
+    bail!(language.text(
+        "Stopping background processes is unsupported on this platform",
+        "当前平台不支持停止后台进程"
+    ))
+}
+
 pub async fn wrap(
     path: &Path,
     data_dir: &Path,
@@ -553,26 +802,64 @@ pub async fn wrap(
         "Provide an Agent command to wrap",
         "请提供要启动的 Agent 命令",
     ))?;
+    if std::env::var("SLIMGATE_DISABLE").is_ok_and(|value| value.trim() == "1") {
+        let status = run_direct_agent(program, args, language).await?;
+        return Ok(exit_code_from_status(status));
+    }
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
     let session = format!("wrap-{timestamp}-{}", std::process::id());
-    let service = Service::start(path, data_dir, Some(session), language).await?;
+    let service = Service::start(path, data_dir, Some(session.clone()), language).await?;
     let base = format!("http://{}", service.address);
     let result = run_agent(program, args, &base, data_dir, language).await;
     let stopped = service.finish().await;
     let status = result?;
     stopped?;
+    if let Ok(Some(summary)) = read_stats(&db_path(data_dir), &StatsScope::Session(session))
+        && summary.attempts > 0
+    {
+        eprintln!("{}", format_one_line_summary(&summary, language));
+    }
+    Ok(exit_code_from_status(status))
+}
+
+fn exit_code_from_status(status: ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
-        Ok(status
+        status
             .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
     }
     #[cfg(not(unix))]
-    Ok(status.code().unwrap_or(1))
+    {
+        status.code().unwrap_or(1)
+    }
+}
+
+async fn run_direct_agent(
+    program: &OsString,
+    args: &[OsString],
+    language: Language,
+) -> Result<ExitStatus> {
+    #[cfg(unix)]
+    let _interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+    #[cfg(windows)]
+    let _interrupt = tokio::signal::windows::ctrl_c().ok();
+    let resolved = resolve_program(program);
+    let mut child = Command::new(&resolved)
+        .args(args)
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "{} {program:?}",
+                language.text("Could not start", "无法启动")
+            )
+        })?;
+    Ok(child.wait().await?)
 }
 
 async fn run_agent(
@@ -1049,5 +1336,22 @@ mod tests {
             loopback_no_proxy(Some("internal.corp, 127.0.0.1")),
             "internal.corp,127.0.0.1,localhost"
         );
+    }
+
+    #[test]
+    fn pid_record_round_trips_and_only_removes_matching_pid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = pid_path(dir.path());
+        let record = PidRecord {
+            pid: 4242,
+            listen: "127.0.0.1:8787".parse()?,
+        };
+        write_pid_record(&path, &record)?;
+        assert_eq!(read_pid_record(&path), Some(record));
+        remove_own_pid_record(&path, 9999);
+        assert!(path.exists());
+        remove_own_pid_record(&path, 4242);
+        assert!(!path.exists());
+        Ok(())
     }
 }

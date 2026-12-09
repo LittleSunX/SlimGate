@@ -1,4 +1,5 @@
 mod pricing;
+pub mod stats;
 mod usage;
 
 use std::{
