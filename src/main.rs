@@ -3,7 +3,6 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, IsTerminal, Write},
-    net::IpAddr,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -19,11 +18,11 @@ use slimgate::{
 };
 use tracing_subscriber::EnvFilter;
 
+mod agents;
 mod service;
 mod shell;
 
-const OFFICIAL_ANTHROPIC_URL: &str = "https://api.anthropic.com";
-const OFFICIAL_OPENAI_URL: &str = "https://api.openai.com";
+use agents::{DiscoveredUpstreams, OFFICIAL_ANTHROPIC_URL, OFFICIAL_OPENAI_URL};
 
 #[derive(Parser)]
 #[command(version, about = "A local reverse proxy for coding agent APIs")]
@@ -413,16 +412,6 @@ fn run_shell(action: ShellAction, language: Language) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct DetectedUpstreams {
-    anthropic_url: String,
-    anthropic_source: Option<String>,
-    openai_url: String,
-    openai_source: Option<String>,
-    has_anthropic_key: bool,
-    has_openai_key: bool,
-}
-
 fn init(
     path: &Path,
     protocol: Option<InitProtocol>,
@@ -430,7 +419,7 @@ fn init(
     language: Language,
 ) -> Result<()> {
     let interactive = io::stdin().is_terminal() && protocol.is_none();
-    let mut detected = detect_upstreams();
+    let mut detected = agents::discover_upstreams();
 
     if interactive {
         if let Some(source) = &detected.anthropic_source {
@@ -543,8 +532,8 @@ fn init(
     if interactive {
         let enable_shell = prompt_yes_no(
             language.text(
-                "Enable shell integration so typing `claude` runs through SlimGate automatically?",
-                "是否开启终端快捷接管（仅写入 Shell 配置，不改 Claude 配置，之后直接输入 claude 即可）？",
+                "Enable shell integration so typing `claude` / `codex` runs through SlimGate automatically?",
+                "是否开启终端快捷接管（仅写入 Shell 配置，不改任何 Agent 配置文件，之后直接输入 claude / codex 即可）？",
             ),
             true,
             language,
@@ -571,90 +560,7 @@ fn init(
     Ok(())
 }
 
-fn detect_upstreams() -> DetectedUpstreams {
-    let claude_url = claude_settings_path()
-        .and_then(|path| fs::read_to_string(&path).ok().map(|raw| (path, raw)))
-        .and_then(|(path, raw)| {
-            extract_claude_base_url(&raw).map(|url| (url, path.display().to_string()))
-        });
-    let env_anthropic = env::var("ANTHROPIC_BASE_URL")
-        .ok()
-        .and_then(|raw| sanitize_upstream_url(&raw))
-        .map(|url| (url, "ANTHROPIC_BASE_URL".to_owned()));
-    let (anthropic_url, anthropic_source) = claude_url
-        .or(env_anthropic)
-        .filter(|(url, _)| url.trim_end_matches('/') != OFFICIAL_ANTHROPIC_URL)
-        .map_or_else(
-            || (OFFICIAL_ANTHROPIC_URL.to_owned(), None),
-            |(url, source)| (url, Some(source)),
-        );
-
-    let env_openai = env::var("OPENAI_BASE_URL")
-        .ok()
-        .and_then(|raw| sanitize_upstream_url(&raw))
-        .filter(|url| url.trim_end_matches('/') != OFFICIAL_OPENAI_URL)
-        .map(|url| (url, "OPENAI_BASE_URL".to_owned()));
-    let (openai_url, openai_source) = env_openai.map_or_else(
-        || (OFFICIAL_OPENAI_URL.to_owned(), None),
-        |(url, source)| (url, Some(source)),
-    );
-
-    DetectedUpstreams {
-        anthropic_url,
-        anthropic_source,
-        openai_url,
-        openai_source,
-        has_anthropic_key: has_key("ANTHROPIC_API_KEY"),
-        has_openai_key: has_key("OPENAI_API_KEY"),
-    }
-}
-
-fn claude_settings_path() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let home = env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)?;
-    #[cfg(not(windows))]
-    let home = env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)?;
-    Some(home.join(".claude").join("settings.json"))
-}
-
-fn extract_claude_base_url(content: &str) -> Option<String> {
-    let parsed: serde_json::Value = serde_json::from_str(content).ok()?;
-    let raw = parsed
-        .get("env")
-        .and_then(|env| env.get("ANTHROPIC_BASE_URL"))
-        .and_then(serde_json::Value::as_str)?;
-    sanitize_upstream_url(raw)
-}
-
-fn sanitize_upstream_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let url = Url::parse(trimmed).ok()?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return None;
-    }
-    let host = url.host_str()?;
-    if host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-    {
-        return None;
-    }
-    Some(trimmed.trim_end_matches('/').to_owned())
-}
-
-fn render_starter_config(protocol: InitProtocol, detected: &DetectedUpstreams) -> String {
+fn render_starter_config(protocol: InitProtocol, detected: &DiscoveredUpstreams) -> String {
     let mut yaml = String::from(
         "server:\n  listen: 127.0.0.1:8787\n  first_byte_timeout: 15s\n\nproviders:\n",
     );
@@ -699,10 +605,6 @@ fn append_builtin_pricing(yaml: &mut String, base_url: &str) {
             "    pricing:\n      deepseek-flash: {input: 0.30, cached_input: 0.006, output: 1.20}\n      deepseek-v4-pro: {input: 1.32, cached_input: 0.044, output: 3.96}\n",
         );
     }
-}
-
-fn has_key(name: &str) -> bool {
-    env::var(name).is_ok_and(|value| !value.trim().is_empty())
 }
 
 fn prompt_protocol(default: InitProtocol, language: Language) -> Result<InitProtocol> {
@@ -756,30 +658,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_non_loopback_claude_base_url_and_skips_local_proxy_loops() {
-        assert_eq!(
-            extract_claude_base_url(
-                r#"{"env":{"ANTHROPIC_BASE_URL":"https://api.deepseek.com/anthropic/"}}"#
-            ),
-            Some("https://api.deepseek.com/anthropic".into())
-        );
-        assert_eq!(
-            extract_claude_base_url(r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:8787"}}"#),
-            None
-        );
-        assert_eq!(
-            extract_claude_base_url(r#"{"env":{"ANTHROPIC_BASE_URL":"http://localhost:8787"}}"#),
-            None
-        );
-    }
-
-    #[test]
     fn starter_config_includes_deepseek_pricing_and_parses_cleanly() -> Result<()> {
-        let detected = DetectedUpstreams {
+        let detected = DiscoveredUpstreams {
             anthropic_url: "https://api.deepseek.com/anthropic".into(),
             anthropic_source: Some("~/.claude/settings.json".into()),
-            openai_url: OFFICIAL_OPENAI_URL.into(),
-            openai_source: None,
+            openai_url: "https://api.deepseek.com/v1".into(),
+            openai_source: Some("~/.codex/config.toml".into()),
             has_anthropic_key: false,
             has_openai_key: false,
         };
@@ -790,9 +674,14 @@ mod tests {
             config.providers[0].base_url.as_str(),
             "https://api.deepseek.com/anthropic"
         );
+        assert_eq!(
+            config.providers[1].base_url.as_str(),
+            "https://api.deepseek.com/v1"
+        );
         assert!(config.providers[0].forward_client_auth);
+        assert!(config.providers[1].forward_client_auth);
         assert!(config.providers[0].pricing.contains_key("deepseek-v4-pro"));
-        assert!(config.providers[0].pricing.contains_key("deepseek-flash"));
+        assert!(config.providers[1].pricing.contains_key("deepseek-flash"));
         Ok(())
     }
 }

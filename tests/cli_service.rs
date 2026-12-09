@@ -309,6 +309,85 @@ async fn wrap_resolves_claude_shim_and_passes_temporary_settings_file() -> anyho
 }
 
 #[tokio::test]
+async fn wrap_injects_codex_config_override_without_modifying_config_toml() -> anyhow::Result<()> {
+    let data = tempfile::tempdir()?;
+    fs::write(
+        data.path().join("config.yaml"),
+        configuration("127.0.0.1:1".parse()?, "unused"),
+    )?;
+    let codex_home = data.path().join("codex-home");
+    fs::create_dir_all(&codex_home)?;
+    let original_toml = "model_provider = \"deepseek\"\n\n[model_providers.deepseek]\nbase_url = \"https://api.deepseek.com/v1\"\n";
+    let codex_config = codex_home.join("config.toml");
+    fs::write(&codex_config, original_toml)?;
+
+    let bin = data.path().join("bin");
+    fs::create_dir_all(&bin)?;
+    let recorded_args = data.path().join("codex-args.txt");
+    let recorded_api_base = data.path().join("codex-api-base.txt");
+
+    #[cfg(windows)]
+    fs::write(
+        bin.join("codex.cmd"),
+        format!(
+            "@echo off\r\necho %*> \"{}\"\r\necho %OPENAI_API_BASE%> \"{}\"\r\nexit /b 0\r\n",
+            recorded_args.display(),
+            recorded_api_base.display()
+        ),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = bin.join("codex");
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nprintf '%s %s' \"$1\" \"$2\" > '{}'\nprintf '%s' \"$OPENAI_API_BASE\" > '{}'\n",
+                recorded_args.display(),
+                recorded_api_base.display()
+            ),
+        )?;
+        let mut permissions = fs::metadata(&shim)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&shim, permissions)?;
+    }
+
+    let mut paths = vec![bin];
+    if let Some(existing) = env::var_os("PATH") {
+        paths.extend(env::split_paths(&existing));
+    }
+    let joined_path = env::join_paths(paths)?;
+
+    let output = timeout(
+        STARTUP_TIMEOUT,
+        cli(data.path())
+            .env("PATH", joined_path)
+            .env("CODEX_HOME", &codex_home)
+            .args(["wrap", "--", "codex", "exec", "hello"])
+            .output(),
+    )
+    .await??;
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let args_line = fs::read_to_string(&recorded_args)?;
+    let api_base = fs::read_to_string(&recorded_api_base)?.trim().to_owned();
+    assert!(
+        args_line.contains("-c") && args_line.contains("model_providers.deepseek.base_url="),
+        "unexpected codex args: {args_line:?}"
+    );
+    assert!(
+        args_line.contains(&api_base),
+        "codex override {args_line:?} should point to {api_base:?}"
+    );
+    assert_eq!(fs::read_to_string(&codex_config)?, original_toml);
+    Ok(())
+}
+
+#[tokio::test]
 async fn background_status_stop_and_stats_lifecycle() -> anyhow::Result<()> {
     let upstream = TcpListener::bind("127.0.0.1:0").await?;
     let upstream_address = upstream.local_addr()?;

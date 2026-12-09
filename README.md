@@ -93,14 +93,15 @@ cargo install --path . --locked
 slimgate init
 ```
 
-- **自动识别现有上游**：`slimgate init` 会只读检测 `~/.claude/settings.json` 与当前环境变量中的上游地址（绝不修改原文件），若检测到 DeepSeek 等已知上游还会自动附带参考单价，无需手改 YAML。
-- **终端一键接管**：向导最后可选择开启 Shell 集成（也可随时手动执行 `slimgate shell install`，卸载执行 `slimgate shell uninstall`）。开启后重开终端，**平时照常直接输入 `claude` 或 `codex`** 即可自动走 SlimGate，完全不改动 `~/.claude/settings.json`；临时想绕过代理时设置 `SLIMGATE_DISABLE=1` 即可。
+- **自动识别现有上游**：`slimgate init` 会只读检测通用环境变量（`ANTHROPIC_BASE_URL` / `ANTHROPIC_API_BASE` / `OPENAI_BASE_URL` / `OPENAI_API_BASE`）及常见 Agent 配置（如 Claude Code `~/.claude/settings.json`、Codex CLI `~/.codex/config.toml`、Aider `~/.aider.conf.yml`），**绝不修改任何原文件**；识别到 DeepSeek 等已知上游时还会自动附带参考单价，无需手改 YAML。
+- **终端一键接管**：向导最后可选择开启 Shell 集成（也可随时手动执行 `slimgate shell install`，卸载执行 `slimgate shell uninstall`）。开启后重开终端，**平时照常直接输入 `claude` 或 `codex`** 即可自动走 SlimGate，完全不改动客户端配置文件；临时想绕过代理时设置 `SLIMGATE_DISABLE=1` 即可。
 - **手动单次包裹**：若不开启 Shell 集成，也可以直接运行：
   ```sh
   slimgate wrap -- claude
+  slimgate wrap -- codex
   ```
 - **退出自动战报**：通过 `wrap`（或 Shell 集成）退出 Agent 时，终端末尾会自动打印一行本次会话的请求数、压缩节省 Token、缓存命中率与预估花费，无需另开监控窗口。
-- `slimgate wrap` 会自动注入 `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` 与本地回环 `NO_PROXY`，Windows 下自动解析 npm 安装的 `.cmd` / `.bat` 命令封装；包裹 `claude` 时通过临时 `--settings` 文件在当次会话覆盖入口地址（退出自动清理），前台 `Ctrl+C` 由 Agent 自身接收处理。
+- `slimgate wrap` 会为所有 Agent 自动注入 `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_BASE`、`OPENAI_BASE_URL`、`OPENAI_API_BASE` 与本地回环 `NO_PROXY`，Windows 下自动解析 npm 安装的 `.cmd` / `.bat` 命令封装；针对配置文件优先级高于环境变量的客户端，自动通过官方 CLI 临时参数做当次会话覆盖（Claude Code 注入临时 `--settings` 并在退出后删除，Codex CLI 针对自定义 `model_provider` 注入 `-c model_providers.<name>.base_url=...`），全程零侵入。前台 `Ctrl+C` 由 Agent 自身接收处理。
 
 ### 方式二：独立常驻运行
 
