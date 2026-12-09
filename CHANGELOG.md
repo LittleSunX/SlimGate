@@ -2,6 +2,15 @@
 
 本项目的所有重要变更都会记录在此文件中。版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.2.0] - 2026-12-09
+
+### 新增（Added）
+
+- **智能初始化向导（`slimgate init`）**：只读识别 `~/.claude/settings.json` 与当前环境变量中的上游地址（绝不修改客户端原文件），识别到 DeepSeek 等已知上游时自动附带参考定价，并可在向导末尾一键开启终端快捷接管；新增 `--force` 支持按需重置配置。
+- **一键 Shell 集成（`slimgate shell install|uninstall|print`）**：支持 PowerShell、Bash、Zsh，在 Shell 配置文件中写入带标记块的轻量包装函数（可幂等更新与一键无残留卸载），之后直接输入 `claude` / `codex` 即可自动走 SlimGate，无需手敲 `slimgate wrap --`。随时可通过 `SLIMGATE_DISABLE=1` 临时跳过代理。
+- **会话退出一行战报与速览统计（`slimgate stats`）**：退出 `slimgate wrap` 时自动在 stderr 打印一行本次会话的请求数、压缩节省 Token、缓存命中率与预估花费；新增 `slimgate stats [--days N|--session ID] [--json]` 随时快速查看汇总与渠道明细，无需另开全屏 TUI。
+- **后台生命周期管理（`slimgate status` / `slimgate stop`）**：后台模式自动维护 `slimgate.pid`，支持一键查看运行状态与今日统计、一键停止后台进程，并阻止重复启动后台实例。
+
 ## [0.1.1] - 2026-12-09
 
 ### 修复（Fixed）
