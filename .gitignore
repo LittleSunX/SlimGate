@@ -3,6 +3,7 @@
 /config.yaml
 /docs/
 /AGENTS.md
+/website/
 
 # Build output
 /dist/
