@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -11,7 +11,11 @@ use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use reqwest::Url;
 use slim::{
-    config::Config,
+    compress::{
+        CompressionDebugReport, RULE_NAMES, RequestDebugReport, ToolCallContext, inspect_request,
+        inspect_text,
+    },
+    config::{Compression, Config, Protocol},
     locale::Language,
     telemetry::stats::{StatsScope, format_stats_report, read_stats},
     tui,
@@ -98,6 +102,44 @@ enum Command {
         #[command(subcommand)]
         action: ShellAction,
     },
+    /// Test compression rules locally on a log file, stdin, or full request JSON
+    Compress {
+        /// Input file path (omit or pass '-' to read from stdin)
+        #[arg(value_name = "FILE")]
+        file: Option<PathBuf>,
+
+        /// Show compression stats and triggered rules without printing the compressed body
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Print machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+
+        /// Simulate tool name context (e.g. Bash, Grep, Glob, Read, mcp__github__list_issues)
+        #[arg(long, value_name = "NAME")]
+        tool: Option<String>,
+
+        /// Simulate shell command context (e.g. "cargo build", "pnpm install")
+        #[arg(long, value_name = "CMD")]
+        command: Option<String>,
+
+        /// Parse input as a full Anthropic or OpenAI JSON request payload
+        #[arg(long, value_enum)]
+        protocol: Option<CompressProtocol>,
+
+        /// Override compression rules (comma-separated rule names)
+        #[arg(long, value_name = "RULES", value_delimiter = ',')]
+        rules: Vec<String>,
+
+        /// Override fallback truncation threshold in Unicode characters (default: 2000)
+        #[arg(long, value_name = "CHARS")]
+        min_chars: Option<usize>,
+
+        /// Override structured rule threshold in Unicode characters (default: 800)
+        #[arg(long, value_name = "CHARS")]
+        structured_min_chars: Option<usize>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -143,6 +185,21 @@ enum InitProtocol {
     Anthropic,
     Openai,
     Both,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CompressProtocol {
+    Anthropic,
+    Openai,
+}
+
+impl From<CompressProtocol> for Protocol {
+    fn from(value: CompressProtocol) -> Self {
+        match value {
+            CompressProtocol::Anthropic => Self::Anthropic,
+            CompressProtocol::Openai => Self::OpenAi,
+        }
+    }
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -257,6 +314,20 @@ fn chinese_help(command: clap::Command) -> clap::Command {
                         .mut_arg("shell", |arg| arg.help("目标 Shell（powershell / bash / zsh）"))
                         .mut_arg("agents", |arg| arg.help("要包装的 Agent 命令，逗号分隔（默认 claude,codex）"))
                 })
+        })
+        .mut_subcommand("compress", |command| {
+            chinese_help_flag(command)
+                .about("本地调试日志或请求体的压缩效果，便于排查误压")
+                .help_template("{about-with-newline}\n用法：{usage}\n\n参数：\n{positionals}\n\n选项：\n{options}\n")
+                .mut_arg("file", |arg| arg.help("输入文件路径（省略或传 - 表示从标准输入读取）"))
+                .mut_arg("dry_run", |arg| arg.help("仅输出压缩统计与各规则命中明细，不打印压缩正文"))
+                .mut_arg("json", |arg| arg.help("以 JSON 格式输出调试报告"))
+                .mut_arg("tool", |arg| arg.help("模拟工具名上下文（如 Bash、Grep、Glob、Read、mcp__github__list_issues）"))
+                .mut_arg("command", |arg| arg.help("模拟命令上下文（如 \"cargo build\"、\"pnpm install\"）"))
+                .mut_arg("protocol", |arg| arg.help("按完整 Anthropic 或 OpenAI 请求 JSON 解析并自动关联 tool_use / tool_calls"))
+                .mut_arg("rules", |arg| arg.help("临时覆盖压缩规则列表（逗号分隔）"))
+                .mut_arg("min_chars", |arg| arg.help("临时覆盖兜底截断字符阈值（默认 2000）"))
+                .mut_arg("structured_min_chars", |arg| arg.help("临时覆盖结构化规则字符阈值（默认 800）"))
         });
     command.build();
     command.mut_subcommand("help", |command| command.about("显示帮助或指定命令的帮助"))
@@ -281,6 +352,7 @@ async fn run(cli: Cli, language: Language) -> Result<()> {
         None => Config::default_dir()
             .context(language.text("Could not determine data directory", "无法确定本地数据目录"))?,
     };
+    let explicit_config = cli.config.is_some();
     let path = cli.config.unwrap_or_else(|| data_dir.join("config.yaml"));
     match cli.command {
         Command::Init { protocol, force } => init(&path, protocol, force, language),
@@ -308,6 +380,32 @@ async fn run(cli: Cli, language: Language) -> Result<()> {
             std::process::exit(service::wrap(&path, &data_dir, &command, language).await?);
         }
         Command::Shell { action } => run_shell(action, language),
+        Command::Compress {
+            file,
+            dry_run,
+            json,
+            tool,
+            command,
+            protocol,
+            rules,
+            min_chars,
+            structured_min_chars,
+        } => run_compress(
+            &path,
+            explicit_config,
+            CompressOptions {
+                file,
+                dry_run,
+                as_json: json,
+                tool,
+                command,
+                protocol: protocol.map(Protocol::from),
+                rules,
+                min_chars,
+                structured_min_chars,
+            },
+            language,
+        ),
     }
 }
 
@@ -410,6 +508,381 @@ fn run_shell(action: ShellAction, language: Language) -> Result<()> {
         }
     }
     Ok(())
+}
+
+struct CompressOptions {
+    file: Option<PathBuf>,
+    dry_run: bool,
+    as_json: bool,
+    tool: Option<String>,
+    command: Option<String>,
+    protocol: Option<Protocol>,
+    rules: Vec<String>,
+    min_chars: Option<usize>,
+    structured_min_chars: Option<usize>,
+}
+
+fn run_compress(
+    config_path: &Path,
+    explicit_config: bool,
+    options: CompressOptions,
+    language: Language,
+) -> Result<()> {
+    let mut settings = if explicit_config {
+        Config::load(config_path)
+            .with_context(|| {
+                format!(
+                    "{} {}",
+                    language.text("Could not load config", "无法加载配置"),
+                    config_path.display()
+                )
+            })?
+            .compression
+    } else if config_path.exists() {
+        Config::load(config_path)
+            .map(|config| config.compression)
+            .unwrap_or_default()
+    } else {
+        Compression::default()
+    };
+    settings.enabled = true;
+
+    if !options.rules.is_empty() {
+        for rule in &options.rules {
+            if !RULE_NAMES.contains(&rule.as_str()) {
+                bail!(
+                    "{} {rule:?} ({}: {})",
+                    language.text("Unknown compression rule", "未知的压缩规则"),
+                    language.text("available", "可用规则"),
+                    RULE_NAMES.join(", ")
+                );
+            }
+        }
+        settings.rules = options.rules;
+    }
+    if let Some(min_chars) = options.min_chars {
+        if min_chars == 0 {
+            bail!(language.text("--min-chars must be positive", "--min-chars 必须大于 0"));
+        }
+        settings.min_chars = min_chars;
+    }
+    if let Some(structured_min_chars) = options.structured_min_chars {
+        if structured_min_chars == 0 {
+            bail!(language.text(
+                "--structured-min-chars must be positive",
+                "--structured-min-chars 必须大于 0"
+            ));
+        }
+        settings.structured_min_chars = structured_min_chars;
+    }
+
+    let input = read_compress_input(options.file.as_deref(), language)?;
+
+    if let Some(protocol) = options.protocol {
+        let request: serde_json::Value = serde_json::from_str(&input).context(language.text(
+            "Input is not valid JSON for --protocol mode",
+            "--protocol 模式下输入必须是合法的 JSON",
+        ))?;
+        let report = inspect_request(&request, protocol, &settings, !options.dry_run);
+        if options.as_json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else if options.dry_run {
+            print!("{}", format_request_debug_report(&report, language));
+        } else {
+            if let Some(output) = &report.output {
+                println!("{}", serde_json::to_string_pretty(output)?);
+            }
+            eprintln!("{}", format_request_summary_line(&report, language));
+        }
+        return Ok(());
+    }
+
+    let context = ToolCallContext {
+        tool_name: options.tool,
+        command: options.command,
+    };
+    let report = inspect_text(&input, &settings, &context, !options.dry_run);
+    if options.as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if options.dry_run {
+        print!("{}", format_text_debug_report(&report, &settings, language));
+    } else {
+        if let Some(output) = &report.output {
+            io::stdout().write_all(output.as_bytes())?;
+            io::stdout().flush()?;
+        }
+        eprintln!("{}", format_text_summary_line(&report, language));
+    }
+    Ok(())
+}
+
+fn read_compress_input(file: Option<&Path>, language: Language) -> Result<String> {
+    if let Some(path) = file
+        && path != Path::new("-")
+    {
+        return fs::read_to_string(path).with_context(|| {
+            format!(
+                "{} {}",
+                language.text("Could not read input file", "无法读取输入文件"),
+                path.display()
+            )
+        });
+    }
+    if io::stdin().is_terminal() {
+        bail!(language.text(
+            "No input provided. Pass a file path or pipe text via stdin.",
+            "未提供输入。请传入文件路径或通过标准输入管道传入日志。"
+        ));
+    }
+    let mut buffer = String::new();
+    io::stdin().read_to_string(&mut buffer)?;
+    Ok(buffer)
+}
+
+fn reduction_percent(before: u64, after: u64) -> f64 {
+    if before == 0 {
+        0.0
+    } else {
+        100.0 * before.saturating_sub(after) as f64 / before as f64
+    }
+}
+
+fn format_text_debug_report(
+    report: &CompressionDebugReport,
+    settings: &Compression,
+    language: Language,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let pct = reduction_percent(report.original_bytes as u64, report.compressed_bytes as u64);
+    let _ = writeln!(
+        out,
+        "{}",
+        language.text("Slim compress (dry-run)", "Slim 压缩预览（dry-run）")
+    );
+    if report.tool_name.is_some() || report.command.is_some() {
+        let mut parts = Vec::new();
+        if let Some(tool) = &report.tool_name {
+            parts.push(format!("tool={tool}"));
+        }
+        if let Some(command) = &report.command {
+            parts.push(format!("command={command:?}"));
+        }
+        let _ = writeln!(
+            out,
+            "{} {}",
+            language.text("Context:", "上下文："),
+            parts.join(" · ")
+        );
+    }
+    match language {
+        Language::English => {
+            let _ = writeln!(
+                out,
+                "Input:   {} bytes ({} chars)",
+                report.original_bytes, report.original_chars
+            );
+            let _ = writeln!(
+                out,
+                "Output:  {} bytes ({} chars)",
+                report.compressed_bytes, report.compressed_chars
+            );
+            let _ = writeln!(
+                out,
+                "Saved:   {} bytes ({pct:.1}%) · ~{} tokens",
+                report.saved_bytes, report.estimated_tokens_saved
+            );
+        }
+        Language::SimplifiedChinese => {
+            let _ = writeln!(
+                out,
+                "输入：   {} 字节（{} 字符）",
+                report.original_bytes, report.original_chars
+            );
+            let _ = writeln!(
+                out,
+                "输出：   {} 字节（{} 字符）",
+                report.compressed_bytes, report.compressed_chars
+            );
+            let _ = writeln!(
+                out,
+                "节省：   {} 字节（{pct:.1}%）· 约 {} 个词元",
+                report.saved_bytes, report.estimated_tokens_saved
+            );
+        }
+    }
+    if report.rules.is_empty() {
+        let structured_threshold = settings.effective_structured_min_chars();
+        if report.original_chars <= structured_threshold {
+            match language {
+                Language::English => {
+                    let _ = writeln!(
+                        out,
+                        "No compression triggered (input {} chars <= structured threshold {} chars)",
+                        report.original_chars, structured_threshold
+                    );
+                }
+                Language::SimplifiedChinese => {
+                    let _ = writeln!(
+                        out,
+                        "未触发压缩（输入 {} 字符 ≤ 结构化阈值 {} 字符）",
+                        report.original_chars, structured_threshold
+                    );
+                }
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "{}",
+                language.text(
+                    "No compression rules reduced this input.",
+                    "未触发压缩（所有启用规则均未缩减字节数）。"
+                )
+            );
+        }
+    } else {
+        let _ = writeln!(out, "{}", language.text("Rules triggered:", "命中规则："));
+        for (idx, step) in report.rules.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "  {}. {:<24} {} -> {} B  (-{} B)",
+                idx + 1,
+                step.rule,
+                step.before_bytes,
+                step.after_bytes,
+                step.saved_bytes
+            );
+        }
+    }
+    out
+}
+
+fn format_text_summary_line(report: &CompressionDebugReport, language: Language) -> String {
+    let pct = reduction_percent(report.original_bytes as u64, report.compressed_bytes as u64);
+    let rules = if report.rules.is_empty() {
+        "-".to_owned()
+    } else {
+        report
+            .rules
+            .iter()
+            .map(|r| r.rule)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match language {
+        Language::English => format!(
+            "[slim compress] {} -> {} B (-{pct:.1}%, ~{} tokens) · rules: {rules}",
+            report.original_bytes, report.compressed_bytes, report.estimated_tokens_saved
+        ),
+        Language::SimplifiedChinese => format!(
+            "[slim compress] {} -> {} B（减少 {pct:.1}%，约省 {} 个词元）· 规则：{rules}",
+            report.original_bytes, report.compressed_bytes, report.estimated_tokens_saved
+        ),
+    }
+}
+
+fn format_request_debug_report(report: &RequestDebugReport, language: Language) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let pct = reduction_percent(report.original_bytes, report.compressed_bytes);
+    let _ = writeln!(
+        out,
+        "{}",
+        language.text(
+            "Slim compress request preview (dry-run)",
+            "Slim 请求体压缩预览（dry-run）"
+        )
+    );
+    match language {
+        Language::English => {
+            let _ = writeln!(
+                out,
+                "Blocks:  {} total · {} compressed",
+                report.blocks.len(),
+                report.changed_blocks
+            );
+            let _ = writeln!(
+                out,
+                "Bytes:   {} -> {} B (-{} B, {pct:.1}%) · ~{} tokens",
+                report.original_bytes,
+                report.compressed_bytes,
+                report.saved_bytes,
+                report.estimated_tokens_saved
+            );
+        }
+        Language::SimplifiedChinese => {
+            let _ = writeln!(
+                out,
+                "工具块： 共 {} 个 · 命中压缩 {} 个",
+                report.blocks.len(),
+                report.changed_blocks
+            );
+            let _ = writeln!(
+                out,
+                "字节数： {} -> {} B（节省 {} B，{pct:.1}%）· 约 {} 个词元",
+                report.original_bytes,
+                report.compressed_bytes,
+                report.saved_bytes,
+                report.estimated_tokens_saved
+            );
+        }
+    }
+    for (idx, block) in report.blocks.iter().enumerate() {
+        let block_pct = reduction_percent(
+            block.report.original_bytes as u64,
+            block.report.compressed_bytes as u64,
+        );
+        let ctx = match (&block.report.tool_name, &block.report.command) {
+            (Some(tool), Some(cmd)) => format!(" [{tool}: {cmd}]"),
+            (Some(tool), None) => format!(" [{tool}]"),
+            (None, Some(cmd)) => format!(" [{cmd}]"),
+            (None, None) => String::new(),
+        };
+        let rules = if block.report.rules.is_empty() {
+            "-".to_owned()
+        } else {
+            block
+                .report
+                .rules
+                .iter()
+                .map(|r| r.rule)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "  {}. {}{}: {} -> {} B (-{block_pct:.1}%) · {}",
+            idx + 1,
+            block.call_id,
+            ctx,
+            block.report.original_bytes,
+            block.report.compressed_bytes,
+            rules
+        );
+    }
+    out
+}
+
+fn format_request_summary_line(report: &RequestDebugReport, language: Language) -> String {
+    let pct = reduction_percent(report.original_bytes, report.compressed_bytes);
+    match language {
+        Language::English => format!(
+            "[slim compress] {}/{} blocks compressed · {} -> {} B (-{pct:.1}%, ~{} tokens)",
+            report.changed_blocks,
+            report.blocks.len(),
+            report.original_bytes,
+            report.compressed_bytes,
+            report.estimated_tokens_saved
+        ),
+        Language::SimplifiedChinese => format!(
+            "[slim compress] 命中 {}/{} 个工具块 · {} -> {} B（减少 {pct:.1}%，约省 {} 个词元）",
+            report.changed_blocks,
+            report.blocks.len(),
+            report.original_bytes,
+            report.compressed_bytes,
+            report.estimated_tokens_saved
+        ),
+    }
 }
 
 fn init(

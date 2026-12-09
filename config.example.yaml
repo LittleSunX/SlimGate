@@ -4,14 +4,18 @@ server:
 
 compression:
   enabled: true
+  structured_min_chars: 800
   min_chars: 2000
   save_overflow_blobs: true
   rules:
     - strip_ansi
     - collapse_test_pass
+    - collapse_build_logs
     - filter_lockfile_diff
+    - compact_search_results
     - collapse_repeated_lines
     - filter_directory_tree
+    - compact_mcp_json
     - truncate_json_array
     - head_tail_truncate
 

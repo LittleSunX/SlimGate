@@ -8,6 +8,7 @@ fn settings(names: &[&str], min_chars: usize, save_overflow_blobs: bool) -> Comp
         enabled: true,
         rules: names.iter().map(|name| (*name).to_string()).collect(),
         min_chars,
+        structured_min_chars: min_chars,
         save_overflow_blobs,
     }
 }
@@ -438,4 +439,383 @@ fn blob_quota_preserves_live_pointers_and_reuses_expired_space() {
             .changed_blocks,
         1
     );
+}
+
+#[test]
+fn links_tool_context_across_protocols_and_guards_file_reads_with_stable_cache() {
+    let directory = tempdir().unwrap();
+    let compressor = Compressor::new(directory.path());
+    let config = Compression::default();
+
+    // A cargo build log (~1.1 KB): above structured_min_chars (800), below min_chars (2000).
+    let mut build_log = String::new();
+    for idx in 0..24 {
+        build_log.push_str(&format!("   Compiling workspace-crate-{idx:02} v0.1.0\n"));
+    }
+    build_log.push_str("error[E0308]: mismatched types\n  --> src/lib.rs:42:5\n");
+    assert!(build_log.chars().count() > 800 && build_log.chars().count() < 2000);
+
+    // 1) Anthropic tool_use("Read") skips log-folding rules to protect file contents,
+    //    while tool_use("Bash", command: "cargo build") compresses the exact same text.
+    let make_anthropic = || {
+        json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": "tests/fixture.log"}},
+                        {"type": "tool_use", "id": "toolu_bash", "name": "Bash", "input": {"command": "cargo build --release"}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_read", "content": build_log},
+                        {"type": "tool_result", "tool_use_id": "toolu_bash", "content": build_log}
+                    ]
+                }
+            ]
+        })
+    };
+    let mut first = make_anthropic();
+    let stats = compressor.compress(&mut first, Protocol::Anthropic, &config);
+    assert_eq!(stats.changed_blocks, 1);
+    assert_eq!(first["messages"][1]["content"][0]["content"], build_log);
+    let bash_out = first["messages"][1]["content"][1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(bash_out.contains("build log lines"), "{bash_out}");
+    assert!(bash_out.contains("error[E0308]"), "{bash_out}");
+    assert!(bash_out.contains("src/lib.rs:42:5"), "{bash_out}");
+
+    // Prompt Cache determinism: replaying the exact conversation yields byte-identical output.
+    let mut replay = make_anthropic();
+    assert_eq!(
+        compressor.compress(&mut replay, Protocol::Anthropic, &config),
+        stats
+    );
+    assert_eq!(first, replay);
+
+    // 2) OpenAI Chat Completions tool_calls JSON string arguments
+    let mut chat = json!({
+        "model": "gpt-5.4",
+        "messages": [
+            {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_chat_1",
+                    "type": "function",
+                    "function": {"name": "exec_command", "arguments": "{\"cmd\":\"cargo build\"}"}
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_chat_1", "content": build_log}
+        ]
+    });
+    assert_eq!(
+        compressor
+            .compress(&mut chat, Protocol::OpenAi, &config)
+            .changed_blocks,
+        1
+    );
+    assert!(
+        chat["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("build log lines")
+    );
+
+    // 3) OpenAI Responses API local_shell_call & function_call
+    let mut responses = json!({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "local_shell_call", "call_id": "call_sh", "action": {"command": ["cargo", "build"]}},
+            {"type": "local_shell_call_output", "call_id": "call_sh", "output": json!({"stdout": build_log, "exit_code": 1}).to_string()},
+            {"type": "function_call", "call_id": "call_rd", "name": "read_file", "arguments": "{\"path\":\"a.txt\"}"},
+            {"type": "function_call_output", "call_id": "call_rd", "output": build_log}
+        ]
+    });
+    assert_eq!(
+        compressor
+            .compress(&mut responses, Protocol::OpenAi, &config)
+            .changed_blocks,
+        1
+    );
+    let sh_out: Value =
+        serde_json::from_str(responses["input"][1]["output"].as_str().unwrap()).unwrap();
+    assert!(
+        sh_out["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("build log lines")
+    );
+    assert_eq!(responses["input"][3]["output"], build_log);
+}
+
+#[test]
+fn applies_tiered_thresholds_between_structured_rules_and_fallback_truncation() {
+    let directory = tempdir().unwrap();
+    let compressor = Compressor::new(directory.path());
+    let config = Compression::default();
+    assert_eq!(config.structured_min_chars, 800);
+    assert_eq!(config.min_chars, 2_000);
+
+    // Unstructured prose of ~1,200 chars: above 800, below 2,000 -> NOT truncated!
+    let prose = (0..25)
+        .map(|i| format!("Line {i:02}: distinct developer note explaining architecture detail.\n"))
+        .collect::<String>();
+    assert!(prose.chars().count() > 800 && prose.chars().count() < 2_000);
+    let mut req = chat_request(&prose);
+    assert_eq!(
+        compressor
+            .compress(&mut req, Protocol::OpenAi, &config)
+            .changed_blocks,
+        0
+    );
+    assert_eq!(req["messages"][1]["content"], prose);
+
+    // Structured pretty MCP JSON of ~1,200 chars: above 800 -> compressed structurally without head_tail_truncate!
+    let mcp_json = serde_json::to_string_pretty(&json!({
+        "results": (0..6).map(|i| json!({
+            "id": i,
+            "title": format!("Issue #{i}"),
+            "assignee": null,
+            "milestone": null,
+            "closed_at": null,
+            "description": "",
+            "labels": [],
+            "metadata": {}
+        })).collect::<Vec<_>>()
+    }))
+    .unwrap();
+    assert!(mcp_json.chars().count() > 800 && mcp_json.chars().count() < 2_000);
+    let mut req = chat_request(&mcp_json);
+    let stats = compressor.compress(&mut req, Protocol::OpenAi, &config);
+    assert_eq!(stats.changed_blocks, 1);
+    let out = req["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        !out.contains("Read "),
+        "must not invoke fallback blob truncation"
+    );
+    assert!(!out.contains("assignee"));
+    let parsed: Value = serde_json::from_str(out).unwrap();
+    assert_eq!(parsed["results"].as_array().unwrap().len(), 6);
+}
+
+#[test]
+fn compacts_mcp_json_nested_text_boilerplate_and_oversized_fields_while_keeping_errors() {
+    let directory = tempdir().unwrap();
+    let compressor = Compressor::new(directory.path());
+    let config = Compression::default();
+
+    let long_html = format!("<div>{}</div>", "boilerplate html snippet ".repeat(60));
+    let inner = serde_json::to_string_pretty(&json!({
+        "status": "ok",
+        "results": (0..8).map(|i| json!({
+            "id": i,
+            "title": format!("Search hit {i}"),
+            "body": long_html,
+            "assignee": null,
+            "empty_list": [],
+            "empty_obj": {},
+            "empty_str": "",
+            "nested": {"a": null, "b": ""}
+        })).collect::<Vec<_>>()
+    }))
+    .unwrap();
+    let mcp_envelope = serde_json::to_string_pretty(&json!({
+        "isError": false,
+        "content": [
+            {"type": "text", "text": inner}
+        ]
+    }))
+    .unwrap();
+
+    let mut req = json!({
+        "model": "claude-sonnet-4-6",
+        "messages": [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_mcp", "name": "mcp__github__search_issues", "input": {"q": "slim"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_mcp", "content": mcp_envelope}
+            ]}
+        ]
+    });
+    let stats = compressor.compress(&mut req, Protocol::Anthropic, &config);
+    assert_eq!(stats.changed_blocks, 1);
+    assert!(stats.compressed_bytes * 5 < stats.original_bytes);
+    let out_str = req["messages"][1]["content"][0]["content"]
+        .as_str()
+        .unwrap();
+    let parsed: Value = serde_json::from_str(out_str).unwrap();
+    assert_eq!(parsed["isError"], false);
+    let inner_parsed: Value =
+        serde_json::from_str(parsed["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(inner_parsed["status"], "ok");
+    let results = inner_parsed["results"].as_array().unwrap();
+    // 8 oversized items in MCP context -> 2 head + marker + 2 tail = 5 items
+    assert_eq!(results.len(), 5);
+    assert!(
+        results[2]
+            .as_str()
+            .unwrap()
+            .contains("omitted 4 of 8 items")
+    );
+    assert!(results[0].get("assignee").is_none());
+    assert!(results[0].get("nested").is_none());
+    assert!(
+        results[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Slim omitted")
+    );
+
+    // Preserve active error objects from array folding!
+    let error_items = serde_json::to_string_pretty(&json!({
+        "results": (0..8).map(|i| json!({
+            "id": i,
+            "error": if i == 4 { "timeout connecting to db" } else { "" },
+            "summary": format!("query step {i} completed with metadata payload"),
+            "extra": null,
+            "empty_list": []
+        })).collect::<Vec<_>>()
+    }))
+    .unwrap();
+    let report = inspect_text(
+        &error_items,
+        &config,
+        &ToolCallContext {
+            tool_name: Some("mcp__pg__query".into()),
+            command: None,
+        },
+        true,
+    );
+    let out = report.output.unwrap();
+    assert!(out.contains("timeout connecting to db"), "{out}");
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["results"].as_array().unwrap().len(), 8);
+}
+
+#[test]
+fn collapses_cargo_pnpm_pip_and_docker_build_logs_while_keeping_diagnostics() {
+    let config = settings(&["strip_ansi", "collapse_build_logs"], 200, false);
+
+    let pnpm = format!(
+        "Scope: all 4 workspace projects\nLockfile is up to date, resolution step is skipped\n{}\nERR_PNPM_RECURSIVE_RUN_FIRST_FAIL Command failed with exit code 1\n",
+        (0..20)
+            .map(|i| format!(
+                "Progress: resolved {}, reused {}, downloaded {i}, added {i}\n",
+                100 + i,
+                80 + i
+            ))
+            .collect::<String>()
+    );
+    let pip = format!(
+        "{}ERROR: Could not build wheels for pydantic-core\nSuccessfully installed typing-extensions-4.12.2\n",
+        (0..15)
+            .map(|i| format!("Collecting package-{i}==1.0.{i}\n  Using cached package_{i}-1.0.{i}-py3-none-any.whl (42 kB)\n"))
+            .collect::<String>()
+    );
+    let docker = format!(
+        "{}#18 [builder 9/9] RUN cargo build --release\n#18 1.204 error: could not compile `slim`\n => naming to docker.io/library/slim:latest\n",
+        (1..=16)
+            .map(|i| format!("#{i} [builder {i}/16] CACHED\n#{i} DONE 0.1s\n"))
+            .collect::<String>()
+    );
+
+    for (input, kept, cmd) in [
+        (pnpm, "ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL", "pnpm install"),
+        (
+            pip,
+            "ERROR: Could not build wheels",
+            "pip install -r requirements.txt",
+        ),
+        (docker, "error: could not compile", "docker build ."),
+    ] {
+        let report = inspect_text(
+            &input,
+            &config,
+            &ToolCallContext {
+                tool_name: Some("Bash".into()),
+                command: Some(cmd.into()),
+            },
+            true,
+        );
+        let output = report.output.unwrap();
+        assert!(report.changed, "{cmd}");
+        assert!(output.contains("build log lines"), "{cmd}:\n{output}");
+        assert!(output.contains(kept), "{cmd}:\n{output}");
+    }
+}
+
+#[test]
+fn compacts_grep_and_glob_results_with_common_prefix_and_folding() {
+    let config = settings(&["compact_search_results"], 200, false);
+
+    // 1) Glob file list (Unix paths, 45 files)
+    let glob_list = (0..45)
+        .map(|i| format!("/Users/dev/projects/acme-monorepo/packages/core/src/module_{i:02}.rs\n"))
+        .collect::<String>();
+    let glob_report = inspect_text(
+        &glob_list,
+        &config,
+        &ToolCallContext {
+            tool_name: Some("Glob".into()),
+            command: None,
+        },
+        true,
+    );
+    let glob_out = glob_report.output.unwrap();
+    assert!(glob_report.changed);
+    assert!(
+        glob_out
+            .contains("[Slim common prefix: /Users/dev/projects/acme-monorepo/packages/core/src/]"),
+        "{glob_out}"
+    );
+    assert!(
+        glob_out.contains("[Slim omitted 20 of 45 files]"),
+        "{glob_out}"
+    );
+    assert!(
+        glob_out.contains("module_00.rs") && glob_out.contains("module_44.rs"),
+        "{glob_out}"
+    );
+
+    // 2) Grep matches (Windows drive paths, 60 matches across files with one noisy file)
+    let mut grep_lines = String::new();
+    for i in 0..25 {
+        grep_lines.push_str(&format!(
+            "D:\\workspace\\slim\\src\\compress\\rules.rs:{}:    let value = process({i});\n",
+            i + 10
+        ));
+    }
+    for i in 0..35 {
+        grep_lines.push_str(&format!(
+            "D:\\workspace\\slim\\src\\proxy\\handler_{:02}.rs:{}:    forward_request({i});\n",
+            i % 10,
+            i + 5
+        ));
+    }
+    let grep_report = inspect_text(
+        &grep_lines,
+        &config,
+        &ToolCallContext {
+            tool_name: Some("Grep".into()),
+            command: None,
+        },
+        true,
+    );
+    let grep_out = grep_report.output.unwrap();
+    assert!(grep_report.changed);
+    assert!(
+        grep_out.contains("[Slim common prefix: D:\\workspace\\slim\\src\\]"),
+        "{grep_out}"
+    );
+    assert!(
+        grep_out.contains("more matches in compress\\rules.rs"),
+        "{grep_out}"
+    );
+    assert!(grep_out.contains("match lines across"), "{grep_out}");
+    assert!(grep_report.compressed_bytes * 2 < grep_report.original_bytes);
 }

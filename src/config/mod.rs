@@ -25,20 +25,31 @@ pub struct Server {
     pub first_byte_timeout: Duration,
 }
 
+pub const DEFAULT_COMPRESSION_MIN_CHARS: usize = 2_000;
+pub const DEFAULT_STRUCTURED_MIN_CHARS: usize = 800;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Compression {
     pub enabled: bool,
     pub min_chars: usize,
+    pub structured_min_chars: usize,
     pub save_overflow_blobs: bool,
     pub rules: Vec<String>,
+}
+
+impl Compression {
+    pub fn effective_structured_min_chars(&self) -> usize {
+        self.structured_min_chars.min(self.min_chars)
+    }
 }
 
 impl Default for Compression {
     fn default() -> Self {
         Self {
             enabled: true,
-            min_chars: 2_000,
+            min_chars: DEFAULT_COMPRESSION_MIN_CHARS,
+            structured_min_chars: DEFAULT_STRUCTURED_MIN_CHARS,
             save_overflow_blobs: true,
             rules: crate::compress::RULE_NAMES
                 .iter()
@@ -283,6 +294,11 @@ impl Config {
         if raw.compression.min_chars == 0 {
             return Err(ConfigError::Invalid(
                 "compression.min_chars must be positive".into(),
+            ));
+        }
+        if raw.compression.structured_min_chars == 0 {
+            return Err(ConfigError::Invalid(
+                "compression.structured_min_chars must be positive".into(),
             ));
         }
         for rule in &raw.compression.rules {
@@ -568,6 +584,12 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("storage.blob_max_bytes")
+        );
+        assert!(
+            Config::from_yaml(&format!("{yaml}compression: {{structured_min_chars: 0}}\n"))
+                .unwrap_err()
+                .to_string()
+                .contains("compression.structured_min_chars")
         );
     }
 

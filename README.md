@@ -170,6 +170,7 @@ slim top --session <SESSION_ID>
 | `slim stats [--days N\|--session ID] [--json]` | 快速打印今日、近 N 天或指定会话的费用、压缩与缓存统计 |
 | `slim wrap -- <COMMAND> [ARGS...]` | 启动临时代理并自动注入 API 地址运行指定 Agent，退出打印会话小结 |
 | `slim top [--session <ID>]` | 打开实时终端监控看板 |
+| `slim compress [FILE] [--dry-run] [--tool NAME] [--command CMD] [--protocol anthropic\|openai] [--json]` | 本地调试工具输出或完整请求的压缩效果与逐规则命中明细（不写缓存与快照） |
 | `slim shell <install\|uninstall\|print>` | 安装、卸载或预览 PowerShell / Bash / Zsh 快捷包装函数 |
 
 ---
@@ -178,8 +179,9 @@ slim top --session <SESSION_ID>
 
 Slim 只处理工具返回中的文本内容，不改动系统提示词、用户输入、模型回复及图片等非文本块。
 
-- **触发条件**：默认仅当单段工具输出文本超过 `min_chars`（默认 `2,000` 个 Unicode 字符）时触发压缩管道。
-- **确定性与缓存**：压缩结果由「规则列表签名 + 原文 SHA-256 + 工具调用 ID」共同决定，内存 LRU（128 项）配合磁盘 `compression-cache/` 复用，确保多轮对话回放历史工具输出时文本字节完全一致，避免破坏上游 Prompt Cache。
+- **上下文感知与防误压**：自动关联请求中的 `tool_use` / `tool_calls` / `function_call` / `shell_call` 上下文（工具名与执行命令）传入压缩引擎；对 `Read` / `read_file` / `view_file` 等文件读取工具自动跳过日志/搜索/JSON 字段折叠规则，避免误改源码或配置文件内容。
+- **分层触发阈值**：结构化规则默认在文本超过 `structured_min_chars`（默认 `800` 个 Unicode 字符）时触发；兜底截断 `head_tail_truncate` 仍保持较高阈值 `min_chars`（默认 `2,000` 个 Unicode 字符）。
+- **确定性与缓存**：压缩结果由「规则列表签名 + 阈值配置 + 原文 SHA-256 + 工具调用 ID 与上下文」共同决定，内存 LRU（128 项）配合磁盘 `compression-cache/` 复用，确保多轮对话回放历史工具输出时文本字节完全一致，避免破坏上游 Prompt Cache。
 - **按需可回溯**：当所有结构化规则执行后文本仍超长并触发 `head_tail_truncate` 时，完整原文会落盘至 `blobs/`，并在省略标记中附上绝对文件路径，方便 Agent 在需要细节时直接读取原文件。若快照目录达到容量上限导致无法落盘，Slim 会自动跳过截断以防止丢失信息。
 
 ### 内置压缩规则
@@ -190,13 +192,31 @@ Slim 只处理工具返回中的文本内容，不改动系统提示词、用户
 | :--- | :--- |
 | `strip_ansi` | 去除终端 ANSI 转义序列、回车覆写进度条噪音与多余连续空行 |
 | `collapse_test_pass` | 折叠 `cargo test` / `pytest` / `go test` / `jest` 等测试输出中的通过用例，保留失败详情与摘要 |
+| `collapse_build_logs` | 折叠 `cargo build`/`check`、`npm`/`pnpm`/`yarn`/`bun`、`pip`/`uv` 与 `docker build` 中的常规编译下载进度日志，保留报错、警告与构建摘要 |
 | `filter_lockfile_diff` | 在 `git diff` 中省略 `package-lock.json`、`pnpm-lock.yaml`、`yarn.lock`、`Cargo.lock`、`poetry.lock`、`uv.lock`、`go.sum` 等常见 lockfile 变更内容 |
+| `compact_search_results` | 面向 `Grep` / `Glob` / `rg` / `find` 提取公共目录前缀（兼容 Unix 与 Windows 盘符路径），折叠超大文件列表与单文件高频刷屏匹配 |
 | `collapse_repeated_lines` | 将连续重复出现的日志行折叠为单行加重复次数标记 |
 | `filter_directory_tree` | 在 Unix / Windows 目录树输出中省略 `node_modules`、`target`、`.git` 下的子树条目，保留顶层目录节点 |
+| `compact_mcp_json` | 面向 MCP 与结构化 JSON 压缩空白缩进、剔除冗余空值/`null`/空集合样板字段、解包压缩嵌套在 MCP `content[].text` 内的 JSON、裁剪多条目数组中的超长非代码字段，并保留错误与状态字段 |
 | `truncate_json_array` | 对长度 ≥ 10 且元素结构一致的同质 JSON 数组保留首 3 项与尾 3 项（自动跳过含 `error`/`errors` 字段的对象数组） |
 | `head_tail_truncate` | 兜底首尾截断（保留头尾各 40% 字符），并在标记中附上 `blobs/` 原文快照路径 |
 
 可通过 `compression.enabled: false` 关闭全局压缩，或通过 `compression.save_overflow_blobs: false` 关闭原文落盘。
+
+### 本地调试压缩效果
+
+使用 `slim compress` 可在本地直接测试任意日志、MCP JSON 或完整请求体（支持 `--dry-run` 查看逐规则命中明细，不写磁盘缓存或快照）：
+
+```sh
+# 预览构建日志压缩收益与命中规则
+slim compress build.log --tool Bash --command "cargo build" --dry-run
+
+# 通过管道测试 MCP 返回 JSON，并以 JSON 格式输出调试报告
+cat mcp-search.json | slim compress --tool mcp__github__search_issues --dry-run --json
+
+# 直接调试完整的 Anthropic / OpenAI 请求 JSON（自动关联 tool_use / tool_calls 上下文）
+slim compress request.json --protocol anthropic --dry-run
+```
 
 ---
 
@@ -213,14 +233,18 @@ server:
 
 compression:
   enabled: true
+  structured_min_chars: 800
   min_chars: 2000
   save_overflow_blobs: true
   rules:
     - strip_ansi
     - collapse_test_pass
+    - collapse_build_logs
     - filter_lockfile_diff
+    - compact_search_results
     - collapse_repeated_lines
     - filter_directory_tree
+    - compact_mcp_json
     - truncate_json_array
     - head_tail_truncate
 

@@ -1,16 +1,19 @@
-use std::{borrow::Cow, fmt::Write};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write};
 
 use serde_json::Value;
 
 use super::{CompressionRule, RuleContext};
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BuiltinRule {
     StripAnsi,
     CollapseTestPass,
+    CollapseBuildLogs,
     FilterLockfileDiff,
+    CompactSearchResults,
     CollapseRepeatedLines,
     FilterDirectoryTree,
+    CompactMcpJson,
     TruncateJsonArray,
     HeadTailTruncate,
 }
@@ -20,13 +23,39 @@ impl BuiltinRule {
         match name {
             "strip_ansi" => Some(Self::StripAnsi),
             "collapse_test_pass" => Some(Self::CollapseTestPass),
+            "collapse_build_logs" => Some(Self::CollapseBuildLogs),
             "filter_lockfile_diff" => Some(Self::FilterLockfileDiff),
+            "compact_search_results" => Some(Self::CompactSearchResults),
             "collapse_repeated_lines" => Some(Self::CollapseRepeatedLines),
             "filter_directory_tree" => Some(Self::FilterDirectoryTree),
+            "compact_mcp_json" => Some(Self::CompactMcpJson),
             "truncate_json_array" => Some(Self::TruncateJsonArray),
             "head_tail_truncate" => Some(Self::HeadTailTruncate),
             _ => None,
         }
+    }
+
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::StripAnsi => "strip_ansi",
+            Self::CollapseTestPass => "collapse_test_pass",
+            Self::CollapseBuildLogs => "collapse_build_logs",
+            Self::FilterLockfileDiff => "filter_lockfile_diff",
+            Self::CompactSearchResults => "compact_search_results",
+            Self::CollapseRepeatedLines => "collapse_repeated_lines",
+            Self::FilterDirectoryTree => "filter_directory_tree",
+            Self::CompactMcpJson => "compact_mcp_json",
+            Self::TruncateJsonArray => "truncate_json_array",
+            Self::HeadTailTruncate => "head_tail_truncate",
+        }
+    }
+
+    pub(super) const fn is_fallback(self) -> bool {
+        matches!(self, Self::HeadTailTruncate)
+    }
+
+    pub(super) const fn skip_for_file_read(self) -> bool {
+        !matches!(self, Self::HeadTailTruncate)
     }
 }
 
@@ -35,9 +64,12 @@ impl CompressionRule for BuiltinRule {
         match self {
             Self::StripAnsi => clean_terminal(input),
             Self::CollapseTestPass => collapse_test_pass(input),
+            Self::CollapseBuildLogs => collapse_build_logs(input, context),
             Self::FilterLockfileDiff => filter_lockfile_diff(input),
+            Self::CompactSearchResults => compact_search_results(input, context),
             Self::CollapseRepeatedLines => collapse_repeated_lines(input),
             Self::FilterDirectoryTree => filter_directory_tree(input),
+            Self::CompactMcpJson => compact_mcp_json(input, context),
             Self::TruncateJsonArray => truncate_json_array(input),
             Self::HeadTailTruncate => head_tail_truncate(input, context),
         }
@@ -128,6 +160,236 @@ fn collapse_test_pass(input: &str) -> Option<String> {
         &format!("[Slim omitted {passing} passing tests]\n"),
     );
     Some(output)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BuildKind {
+    Cargo,
+    JsPackage,
+    PythonPackage,
+    Docker,
+}
+
+fn collapse_build_logs(input: &str, context: &RuleContext<'_>) -> Option<String> {
+    let lines: Vec<&str> = input.split_inclusive('\n').collect();
+    if lines.len() < 4 {
+        return None;
+    }
+
+    let mut counts = [0usize; 4];
+    let mut classified = Vec::with_capacity(lines.len());
+    for &line in &lines {
+        let kind = classify_build_noise(line);
+        if let Some(kind) = kind {
+            counts[kind as usize] += 1;
+        }
+        classified.push(kind);
+    }
+
+    let total_noise: usize = counts.iter().sum();
+    let min_noise = if context.is_build_command() { 3 } else { 4 };
+    if total_noise < min_noise {
+        return None;
+    }
+
+    let mut output = String::with_capacity(input.len() / 2);
+    let mut index = 0;
+    let mut changed = false;
+    while index < lines.len() {
+        if classified[index].is_some() {
+            let start = index;
+            let mut run_noise = 0usize;
+            while index < lines.len() {
+                if classified[index].is_some() {
+                    run_noise += 1;
+                    index += 1;
+                } else if lines[index].trim().is_empty()
+                    && index + 1 < lines.len()
+                    && classified[index + 1].is_some()
+                {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            let run_bytes: usize = lines[start..index].iter().map(|line| line.len()).sum();
+            let marker = format!("[Slim omitted {run_noise} build log lines]\n");
+            if run_noise >= 3 && marker.len() < run_bytes {
+                output.push_str(&marker);
+                changed = true;
+            } else {
+                for &line in &lines[start..index] {
+                    output.push_str(line);
+                }
+            }
+        } else {
+            output.push_str(lines[index]);
+            index += 1;
+        }
+    }
+    (changed && output.len() < input.len()).then_some(output)
+}
+
+fn classify_build_noise(line: &str) -> Option<BuildKind> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || is_build_diagnostic(trimmed) {
+        return None;
+    }
+
+    // Cargo build/check/download output
+    if [
+        "Compiling ",
+        "Downloading ",
+        "Downloaded ",
+        "Checking ",
+        "Fresh ",
+        "Updating crates.io index",
+        "Updating git repository ",
+        "Locking ",
+        "Unpacking ",
+        "Documenting ",
+        "Blocking waiting for file lock",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return Some(BuildKind::Cargo);
+    }
+
+    // npm / pnpm / yarn / bun install logs
+    if [
+        "Packages: +",
+        "Progress: resolved ",
+        "Resolving: ",
+        "Lockfile is up to date",
+        "Already up to date",
+        "Scope: all ",
+        "npm http ",
+        "npm timing ",
+        "npm verb ",
+        "npm sill ",
+        "npm info ",
+        "idealTree:",
+        "reify:",
+        "[1/4] Resolving packages",
+        "[2/4] Fetching packages",
+        "[3/4] Linking dependencies",
+        "[4/4] Building fresh packages",
+        "info Fetching ",
+        "Resolving dependencies",
+        "Saved lockfile",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+        || (trimmed.starts_with("+/") && trimmed.contains('@'))
+    {
+        return Some(BuildKind::JsPackage);
+    }
+
+    // pip / uv / poetry install logs
+    if [
+        "Collecting ",
+        "Using cached ",
+        "Requirement already satisfied: ",
+        "Preparing metadata ",
+        "Getting requirements to build wheel",
+        "Building wheel for ",
+        "Created wheel for ",
+        "Stored in directory: ",
+        "Installing build dependencies",
+        "Looking in indexes:",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+        || (trimmed.starts_with("Resolved ") && trimmed.contains(" packages in "))
+        || (trimmed.starts_with("Prepared ") && trimmed.contains(" packages in "))
+        || (trimmed.starts_with("+ ") && trimmed.contains("=="))
+        || (trimmed.contains("━━") && (trimmed.contains("kB/s") || trimmed.contains("MB/s")))
+    {
+        return Some(BuildKind::PythonPackage);
+    }
+
+    // Docker BuildKit & legacy docker build logs
+    if is_docker_buildkit_line(trimmed)
+        || (trimmed.starts_with("=> ") && !trimmed.contains("naming to "))
+        || (trimmed.starts_with("Step ") && trimmed.contains('/') && trimmed.contains(" : "))
+        || trimmed.starts_with("---> ")
+        || trimmed.starts_with("Removing intermediate container ")
+        || is_docker_layer_progress(trimmed)
+    {
+        return Some(BuildKind::Docker);
+    }
+
+    None
+}
+
+fn is_build_diagnostic(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("error:")
+        || lower.starts_with("error[")
+        || lower.starts_with("fatal:")
+        || lower.starts_with("warning:")
+        || lower.starts_with("warning[")
+        || lower.starts_with("warn ")
+        || lower.starts_with("warn:")
+        || lower.starts_with("npm err!")
+        || lower.starts_with("npm error")
+        || lower.starts_with("err_pnpm")
+        || lower.starts_with("--> ")
+        || lower.starts_with("note:")
+        || lower.starts_with("help:")
+        || lower.starts_with("caused by:")
+        || lower.starts_with("traceback ")
+        || lower.starts_with("finished ")
+        || lower.starts_with("running ")
+        || lower.starts_with("successfully ")
+        || lower.starts_with("done in ")
+        || lower.starts_with("added ")
+        || lower.contains(" error:")
+        || lower.contains(" error[")
+        || lower.contains("failed to ")
+        || lower.contains("command failed")
+        || lower.contains("panicked at")
+        || lower.contains("exit code:")
+        || lower.contains("exit status")
+        || lower.contains("non-zero")
+        || lower.contains("writing image ")
+        || lower.contains("naming to ")
+}
+
+fn is_docker_buildkit_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    let Some(after) = rest[digits..].strip_prefix(' ') else {
+        return false;
+    };
+    !after.is_empty()
+}
+
+fn is_docker_layer_progress(trimmed: &str) -> bool {
+    let Some((id, status)) = trimmed.split_once(": ") else {
+        return false;
+    };
+    id.len() >= 8
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && [
+            "Waiting",
+            "Pulling fs layer",
+            "Downloading",
+            "Verifying Checksum",
+            "Download complete",
+            "Extracting",
+            "Pull complete",
+            "Already exists",
+        ]
+        .iter()
+        .any(|prefix| status.starts_with(prefix))
 }
 
 fn filter_lockfile_diff(input: &str) -> Option<String> {
@@ -226,6 +488,281 @@ fn is_lockfile(path: &str) -> bool {
             | "flake.lock"
             | "go.sum"
     )
+}
+
+enum SearchLine<'a> {
+    Grep { path: &'a str, rest: &'a str },
+    Path(&'a str),
+    Other(&'a str),
+}
+
+fn compact_search_results(input: &str, context: &RuleContext<'_>) -> Option<String> {
+    let trimmed_start = input.trim_start();
+    if trimmed_start.starts_with(['{', '['])
+        || input.contains("diff --git ")
+        || input.contains("├──")
+        || input.contains("└──")
+        || input.contains("+---")
+    {
+        return None;
+    }
+
+    let raw_lines: Vec<&str> = input
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    let non_empty: Vec<&str> = raw_lines
+        .iter()
+        .copied()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let min_lines = if context.is_search_tool() { 6 } else { 10 };
+    if non_empty.len() < min_lines {
+        return None;
+    }
+
+    let is_search = context.is_search_tool();
+    let mut parsed = Vec::with_capacity(non_empty.len());
+    let mut grep_count = 0usize;
+    let mut path_count = 0usize;
+    for &line in &non_empty {
+        if let Some((path, rest)) = parse_grep_line(line, is_search) {
+            grep_count += 1;
+            parsed.push(SearchLine::Grep { path, rest });
+        } else if is_path_line(line) {
+            path_count += 1;
+            parsed.push(SearchLine::Path(line.trim()));
+        } else {
+            parsed.push(SearchLine::Other(line));
+        }
+    }
+
+    let total = non_empty.len();
+    let is_grep_mode = grep_count * 10 >= total * 7;
+    let is_file_mode = !is_grep_mode && path_count * 10 >= total * 8;
+    if !is_grep_mode && !is_file_mode {
+        return None;
+    }
+
+    let paths: Vec<&str> = parsed
+        .iter()
+        .filter_map(|entry| match entry {
+            SearchLine::Grep { path, .. } if is_grep_mode => Some(*path),
+            SearchLine::Path(path) if is_file_mode => Some(*path),
+            _ => None,
+        })
+        .collect();
+
+    let prefix = common_dir_prefix(&paths).filter(|p| {
+        let header_cost = "[Slim common prefix: ]\n".len() + p.len();
+        p.len() * paths.len() > header_cost + 24
+    });
+
+    let mut rendered: Vec<String> = Vec::with_capacity(parsed.len() + 2);
+    if is_file_mode {
+        let formatted: Vec<String> = parsed
+            .iter()
+            .map(|entry| match entry {
+                SearchLine::Path(path) => strip_prefix_opt(path, prefix).to_owned(),
+                SearchLine::Grep { path, rest } => {
+                    format!("{}{rest}", strip_prefix_opt(path, prefix))
+                }
+                SearchLine::Other(other) => (*other).to_owned(),
+            })
+            .collect();
+        const HEAD_FILES: usize = 15;
+        const TAIL_FILES: usize = 10;
+        if formatted.len() > HEAD_FILES + TAIL_FILES + 5 {
+            let omitted = formatted.len() - HEAD_FILES - TAIL_FILES;
+            rendered.extend_from_slice(&formatted[..HEAD_FILES]);
+            rendered.push(format!(
+                "[Slim omitted {omitted} of {} files]",
+                formatted.len()
+            ));
+            rendered.extend_from_slice(&formatted[formatted.len() - TAIL_FILES..]);
+        } else {
+            rendered = formatted;
+        }
+    } else {
+        // Grep mode: cap per-file spam first, then overall excessive match lists.
+        let mut file_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for entry in &parsed {
+            if let SearchLine::Grep { path, .. } = entry {
+                *file_counts.entry(*path).or_insert(0) += 1;
+            }
+        }
+        let apply_per_file_cap = grep_count > 35;
+        let mut seen_per_file: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut omitted_per_file: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut condensed: Vec<String> = Vec::with_capacity(parsed.len());
+
+        const PER_FILE_HEAD: usize = 5;
+        const PER_FILE_TAIL: usize = 2;
+
+        for entry in &parsed {
+            match entry {
+                SearchLine::Grep { path, rest } => {
+                    let display_path = strip_prefix_opt(path, prefix);
+                    let total_for_file = file_counts[path];
+                    let pos = {
+                        let count = seen_per_file.entry(*path).or_insert(0);
+                        let current = *count;
+                        *count += 1;
+                        current
+                    };
+                    if apply_per_file_cap && total_for_file > PER_FILE_HEAD + PER_FILE_TAIL + 3 {
+                        if pos < PER_FILE_HEAD {
+                            condensed.push(format!("{display_path}{rest}"));
+                        } else if pos == PER_FILE_HEAD {
+                            let skipped = total_for_file - PER_FILE_HEAD - PER_FILE_TAIL;
+                            omitted_per_file.insert(*path, skipped);
+                            condensed.push(format!(
+                                "[Slim omitted {skipped} more matches in {display_path}]"
+                            ));
+                        } else if pos >= total_for_file - PER_FILE_TAIL {
+                            condensed.push(format!("{display_path}{rest}"));
+                        }
+                    } else {
+                        condensed.push(format!("{display_path}{rest}"));
+                    }
+                }
+                SearchLine::Path(path) => {
+                    condensed.push(strip_prefix_opt(path, prefix).to_owned());
+                }
+                SearchLine::Other(other) => {
+                    condensed.push((*other).to_owned());
+                }
+            }
+        }
+
+        const HEAD_MATCHES: usize = 20;
+        const TAIL_MATCHES: usize = 10;
+        if condensed.len() > HEAD_MATCHES + TAIL_MATCHES + 10 {
+            let omitted = condensed.len() - HEAD_MATCHES - TAIL_MATCHES;
+            rendered.extend_from_slice(&condensed[..HEAD_MATCHES]);
+            rendered.push(format!(
+                "[Slim omitted {omitted} of {} match lines across {} files]",
+                condensed.len(),
+                file_counts.len()
+            ));
+            rendered.extend_from_slice(&condensed[condensed.len() - TAIL_MATCHES..]);
+        } else {
+            rendered = condensed;
+        }
+    }
+
+    let mut output = String::with_capacity(input.len());
+    if let Some(prefix) = prefix {
+        let _ = writeln!(output, "[Slim common prefix: {prefix}]");
+    }
+    for (idx, line) in rendered.iter().enumerate() {
+        output.push_str(line);
+        if idx + 1 < rendered.len() || input.ends_with('\n') {
+            output.push('\n');
+        }
+    }
+    (output.len() < input.len()).then_some(output)
+}
+
+fn parse_grep_line(line: &str, allow_unnumbered: bool) -> Option<(&str, &str)> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with(['[', '{', '-', '+', '*', '#', '|', '>']) {
+        return None;
+    }
+    let search_start = if has_windows_drive_prefix(trimmed) {
+        2
+    } else {
+        0
+    };
+    let colon_offset = trimmed[search_start..].find(':')?;
+    let colon = search_start + colon_offset;
+    let path = &trimmed[..colon];
+    if !is_path_line(path) {
+        return None;
+    }
+    let rest = &trimmed[colon..];
+    let after_colon = &rest[1..];
+    let digits = after_colon.bytes().take_while(u8::is_ascii_digit).count();
+    let has_line_number = digits > 0
+        && after_colon
+            .as_bytes()
+            .get(digits)
+            .is_some_and(|b| matches!(b, b':' | b'-'));
+    if has_line_number || (allow_unnumbered && !after_colon.is_empty()) {
+        Some((path, rest))
+    } else {
+        None
+    }
+}
+
+fn is_path_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 3
+        || trimmed.contains('\t')
+        || trimmed.contains("  ")
+        || trimmed.contains("://")
+        || trimmed.contains(": ")
+        || trimmed.starts_with(['-', '+', '*', '#', '[', '{', '|', '>', '"', '\''])
+    {
+        return false;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return true;
+    }
+    // Single-segment filename with extension (e.g. Cargo.toml)
+    trimmed.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && !stem.contains(' ')
+            && !ext.is_empty()
+            && ext.len() <= 8
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+fn has_windows_drive_prefix(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn common_dir_prefix<'a>(paths: &[&'a str]) -> Option<&'a str> {
+    let first = *paths.first()?;
+    if paths.len() < 4 {
+        return None;
+    }
+    let mut prefix_len = first.len();
+    for &path in &paths[1..] {
+        let limit = prefix_len.min(path.len());
+        let shared = first.as_bytes()[..limit]
+            .iter()
+            .zip(path.as_bytes()[..limit].iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        prefix_len = shared;
+        if prefix_len < 12 {
+            return None;
+        }
+    }
+    // Snap back to a UTF-8 char boundary and directory separator ('/' or '\\').
+    while prefix_len > 0 && !first.is_char_boundary(prefix_len) {
+        prefix_len -= 1;
+    }
+    let candidate = &first[..prefix_len];
+    let cut = candidate.rfind(['/', '\\'])?;
+    let dir_prefix = &first[..=cut];
+    let sep_count = dir_prefix
+        .bytes()
+        .filter(|b| matches!(b, b'/' | b'\\'))
+        .count();
+    let meaningful = dir_prefix.len() >= 12
+        && (sep_count >= 2 || (has_windows_drive_prefix(dir_prefix) && sep_count >= 1));
+    meaningful.then_some(dir_prefix)
+}
+
+fn strip_prefix_opt<'a>(path: &'a str, prefix: Option<&str>) -> &'a str {
+    prefix.and_then(|p| path.strip_prefix(p)).unwrap_or(path)
 }
 
 fn collapse_repeated_lines(input: &str) -> Option<String> {
@@ -336,6 +873,215 @@ fn tree_indent(line: &str) -> Option<&str> {
         }
     }
     Some(characters.as_str())
+}
+
+fn compact_mcp_json(input: &str, context: &RuleContext<'_>) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.len() > 2 * 1024 * 1024 || !trimmed.starts_with(['{', '[']) {
+        return None;
+    }
+    let mut value: Value = serde_json::from_str(trimmed).ok()?;
+    let aggressive = context.is_mcp_tool() || looks_like_mcp_or_query_json(&value);
+    compact_json_node(&mut value, aggressive, 0, false);
+    let compact = serde_json::to_string(&value).ok()?;
+    (compact.len() < input.len()).then_some(compact)
+}
+
+fn looks_like_mcp_or_query_json(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            fields.keys().any(|key| {
+                matches!(
+                    key.as_str(),
+                    "content"
+                        | "structuredContent"
+                        | "results"
+                        | "items"
+                        | "records"
+                        | "rows"
+                        | "hits"
+                        | "matches"
+                        | "nodes"
+                        | "edges"
+                        | "issues"
+                        | "pull_requests"
+                        | "documents"
+                        | "entries"
+                        | "data"
+                )
+            }) || fields.values().any(|v| {
+                v.as_array()
+                    .is_some_and(|arr| arr.len() >= 3 && arr.iter().all(Value::is_object))
+            })
+        }
+        Value::Array(items) => items.len() >= 3 && items.iter().all(Value::is_object),
+        _ => false,
+    }
+}
+
+fn compact_json_node(
+    value: &mut Value,
+    aggressive: bool,
+    depth: usize,
+    in_multi_object_array: bool,
+) {
+    match value {
+        Value::Object(fields) => {
+            // Unwrap and compact embedded JSON payloads inside MCP text content blocks.
+            let is_mcp_text_block = fields.get("type").and_then(Value::as_str) == Some("text")
+                && fields.get("text").and_then(Value::as_str).is_some();
+            if is_mcp_text_block && let Some(Value::String(text)) = fields.get_mut("text") {
+                let inner = text.trim();
+                if inner.len() >= 400
+                    && inner.starts_with(['{', '['])
+                    && let Ok(mut parsed) = serde_json::from_str::<Value>(inner)
+                {
+                    compact_json_node(&mut parsed, true, 0, false);
+                    if let Ok(serialized) = serde_json::to_string(&parsed)
+                        && serialized.len() < text.len()
+                    {
+                        *text = serialized;
+                    }
+                }
+            }
+
+            let child_in_array = in_multi_object_array;
+            for (key, child) in fields.iter_mut() {
+                if child_in_array
+                    && let Value::String(text) = child
+                    && !is_protected_string_key(key)
+                    && let Some(shortened) = trim_bloated_json_string(text)
+                {
+                    *text = shortened;
+                    continue;
+                }
+                compact_json_node(child, aggressive, depth + 1, false);
+            }
+
+            if aggressive || depth > 0 {
+                fields.retain(|key, child| {
+                    if is_protected_presence_key(key, depth) {
+                        return true;
+                    }
+                    !is_empty_json_value(child)
+                });
+            }
+        }
+        Value::Array(items) => {
+            let is_multi_object = items.len() >= 3 && items.iter().all(Value::is_object);
+            for item in items.iter_mut() {
+                compact_json_node(item, aggressive, depth + 1, is_multi_object);
+            }
+            // Fold medium-sized (6..10) oversized homogeneous object arrays when in MCP/query mode;
+            // arrays with >= 10 items are handled consistently by `truncate_json_array` (3 + 3).
+            if aggressive && (6..10).contains(&items.len()) {
+                let exemplar = &items[0];
+                let homogeneous = items.iter().all(|item| similar_json_items(exemplar, item))
+                    && exemplar.as_object().is_some_and(|fields| {
+                        fields
+                            .keys()
+                            .any(|key| items.iter().all(|item| item.get(key).is_some()))
+                    });
+                if homogeneous
+                    && serde_json::to_string(items).is_ok_and(|serialized| serialized.len() > 2_400)
+                {
+                    const KEPT: usize = 2;
+                    let total = items.len();
+                    let omitted = total - KEPT * 2;
+                    items.splice(
+                        KEPT..total - KEPT,
+                        std::iter::once(Value::String(format!(
+                            "[Slim omitted {omitted} of {total} items]"
+                        ))),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_empty_json_value(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        _ => false,
+    }
+}
+
+fn is_protected_presence_key(key: &str, depth: usize) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "error"
+            | "errors"
+            | "iserror"
+            | "is_error"
+            | "status"
+            | "ok"
+            | "success"
+            | "code"
+            | "exit_code"
+            | "exitcode"
+    ) {
+        return true;
+    }
+    depth == 0
+        && matches!(
+            lower.as_str(),
+            "results"
+                | "items"
+                | "rows"
+                | "records"
+                | "data"
+                | "matches"
+                | "hits"
+                | "nodes"
+                | "files"
+                | "content"
+                | "message"
+        )
+}
+
+fn is_protected_string_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "error"
+            | "errors"
+            | "stack"
+            | "traceback"
+            | "diff"
+            | "patch"
+            | "code"
+            | "source"
+            | "query"
+            | "sql"
+            | "command"
+            | "path"
+            | "url"
+    )
+}
+
+fn trim_bloated_json_string(text: &str) -> Option<String> {
+    const LIMIT_CHARS: usize = 500;
+    const HEAD_CHARS: usize = 200;
+    const TAIL_CHARS: usize = 100;
+    let total_chars = text.chars().count();
+    if total_chars <= LIMIT_CHARS {
+        return None;
+    }
+    let head = text.char_indices().nth(HEAD_CHARS)?.0;
+    let tail = text.char_indices().rev().nth(TAIL_CHARS - 1)?.0;
+    let omitted = total_chars - HEAD_CHARS - TAIL_CHARS;
+    let shortened = format!(
+        "{}\n[Slim omitted {omitted} chars]\n{}",
+        &text[..head],
+        &text[tail..]
+    );
+    (shortened.len() < text.len()).then_some(shortened)
 }
 
 fn truncate_json_array(input: &str) -> Option<String> {

@@ -4,12 +4,23 @@
 
 ## [Unreleased]
 
+### 新增（Added）
+
+- **上下文感知压缩（`src/compress/mod.rs`）**：自动关联 Anthropic `tool_use`、OpenAI Chat `tool_calls` 与 Responses `function_call` / `local_shell_call` / `shell_call` / `mcp_call` 的 `(工具名, 命令)` 上下文传入规则引擎并纳入确定性缓存键，在保持 Prompt Cache 前缀稳定的同时保护 `Read` 等文件读取工具不被日志折叠规则误改。
+- **高频与 MCP 专项压缩规则（`src/compress/rules.rs`）**：
+  - `compact_mcp_json`：MCP 与结构化 JSON 瘦身，自动压缩格式化缩进、剔除冗余空值/`null`/空集合样板字段、裁剪多条目数组中的超长非代码字段并支持解包压缩嵌套在 MCP `content[].text` 内的 JSON 字符串，同时保留错误与状态字段；
+  - `collapse_build_logs`：折叠 `cargo build`/`check`、`npm`/`pnpm`/`yarn`/`bun`、`pip`/`uv`/`poetry` 与 `docker build`（BuildKit/传统模式）中的常规编译下载进度日志，完整保留报错、警告与构建摘要；
+  - `compact_search_results`：面向 `Grep` / `Glob` / `rg` / `find` 提取公共目录前缀（支持 Unix 与 Windows 盘符路径）并折叠超大文件列表与单文件刷屏匹配。
+- **分层触发阈值**：新增 `compression.structured_min_chars`（默认 `800` 字符）用于触发结构化规则，兜底 `head_tail_truncate` 仍沿用较高阈值 `compression.min_chars`（默认 `2000` 字符）。
+- **压缩调试命令（`slim compress`）**：支持从文件、标准输入或完整请求 JSON（`--protocol anthropic|openai`）本地测试压缩效果，提供 `--dry-run` 逐规则命中明细、`--tool` / `--command` 上下文模拟、`--rules` / 阈值覆盖与 `--json` 输出。
+
 ### 变更（Changed）
 
 - **项目更名为 Slim（`slim`）**：包名、CLI 命令、默认数据目录（`~/.slim/`）、环境变量前缀（`SLIM_LANG` / `SLIM_DISABLE`）与仓库地址统一更名为 `slim`（原 SlimGate）；`slim shell install` 与 `slim shell uninstall` 兼容自动清理旧版 `slimgate` Shell 集成块。
 - **多 Agent 适配层（`src/agents.rs`）**：抽离独立的只读配置发现与无侵入 `wrap` 适配层，支持 Claude Code、Codex CLI（`~/.codex/config.toml` 与 `-c` 覆盖）、Aider（`~/.aider.conf.yml`）以及通用 `*_BASE_URL` / `*_API_BASE` 环境变量。
+- **发版标题格式清理**：移除 `CHANGELOG.md` 版本标题后的日期后缀，使 `cargo-dist` 生成的 GitHub Release 标题直接为干净的版本号（如 `v0.3.0`）。
 
-## [0.2.0] - 2026-12-09
+## [v0.2.0]
 
 ### 新增（Added）
 
@@ -18,7 +29,7 @@
 - **会话退出一行战报与速览统计（`slimgate stats`）**：退出 `slimgate wrap` 时自动在 stderr 打印一行本次会话的请求数、压缩节省 Token、缓存命中率与预估花费；新增 `slimgate stats [--days N|--session ID] [--json]` 随时快速查看汇总与渠道明细，无需另开全屏 TUI。
 - **后台生命周期管理（`slimgate status` / `slimgate stop`）**：后台模式自动维护 `slimgate.pid`，支持一键查看运行状态与今日统计、一键停止后台进程，并阻止重复启动后台实例。
 
-## [0.1.1] - 2026-12-09
+## [v0.1.1]
 
 ### 修复（Fixed）
 
@@ -31,7 +42,7 @@
 
 - 在 README 中补充 macOS / Linux（Shell）与 Windows（PowerShell）预编译二进制一键安装命令，以及 `slimgate wrap -- claude` 零侵入机制说明。
 
-## [0.1.0] - 2026-12-09
+## [v0.1.0]
 
 ### 新增（Added）
 
