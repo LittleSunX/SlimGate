@@ -8,6 +8,7 @@ hosting = "github"
 installers = ["shell", "powershell", "homebrew"]
 tap = "LittleSunX/homebrew-tap"
 publish-jobs = ["homebrew"]
+allow-dirty = ["ci"]
 install-updater = false
 install-path = "~/.local/bin"
 msvc-crt-static = true
