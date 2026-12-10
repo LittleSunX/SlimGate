@@ -1083,3 +1083,224 @@ budget:
     tokio::task::spawn_blocking(move || writer.join().unwrap()).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn gemini_native_endpoints_failover_compress_strip_query_key_and_record_usage_and_blobs()
+-> anyhow::Result<()> {
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let primary = serve(Router::new().route(
+        "/v1beta/models/{model_action}",
+        post({
+            let primary_calls = primary_calls.clone();
+            move || async move {
+                primary_calls.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "60")])
+            }
+        }),
+    ))
+    .await;
+
+    let observed = Arc::new(Mutex::new(Vec::<ObservedRequest>::new()));
+    let backup = serve(
+        Router::new()
+            .route(
+                "/v1beta/models",
+                axum::routing::get(|uri: Uri, headers: HeaderMap| async move {
+                    axum::Json(json!({
+                        "models": [{"name": "models/gemini-2.5-pro"}],
+                        "query": uri.query(),
+                        "goog_key": headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()),
+                    }))
+                }),
+            )
+            .route(
+                "/v1beta/models/{model_action}",
+                post({
+                    let observed = observed.clone();
+                    move |request: Request| async move {
+                        let (parts, body) = request.into_parts();
+                        let bytes = to_bytes(body, 64 * 1024).await.unwrap();
+                        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+                        let uri_str = parts.uri.to_string();
+                        observed.lock().unwrap().push(ObservedRequest {
+                            uri: uri_str.clone(),
+                            headers: parts.headers,
+                            body: parsed,
+                        });
+                        if uri_str.contains(":countTokens") {
+                            Response::builder()
+                                .header("content-type", "application/json")
+                                .body(Body::from(r#"{"totalTokens":321}"#))
+                                .unwrap()
+                        } else {
+                            let stream_body = concat!(
+                                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello \"}]}}],\"modelVersion\":\"gemini-2.5-flash\"}\r\n\r\n",
+                                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1200,\"cachedContentTokenCount\":800,\"candidatesTokenCount\":150,\"thoughtsTokenCount\":40},\"modelVersion\":\"gemini-2.5-flash\"}\r\n\r\n"
+                            );
+                            sse(stream_body)
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let yaml = format!(
+        "
+compression:
+  enabled: true
+  structured_min_chars: 200
+  min_chars: 256
+  save_overflow_blobs: true
+  rules: [head_tail_truncate]
+providers:
+  - name: gemini-primary
+    protocol: gemini
+    base_url: '{}'
+    api_key: primary-gemini-key
+    tier: 1
+  - name: gemini-backup
+    protocol: gemini
+    base_url: '{}'
+    api_key: backup-gemini-key
+    tier: 2
+    model_map:
+      gemini-2.5-pro: gemini-2.5-flash
+    pricing:
+      gemini-2.5-flash: {{ input: 0.30, cached_input: 0.075, output: 2.50 }}
+routes:
+  - match_model: 'gemini-*'
+    providers: [gemini-primary, gemini-backup]
+",
+        primary.url(""),
+        backup.url("")
+    );
+
+    let data = tempfile::tempdir()?;
+    let db_path = data.path().join("telemetry.sqlite3");
+    let (telemetry, writer) = slim::telemetry::Telemetry::start(&db_path)?;
+    let runtime = slim::proxy::Runtime::new(
+        Config::from_yaml(&yaml)?,
+        data.path().to_owned(),
+        Some(telemetry.clone()),
+        Some("gemini-sess".into()),
+    )?;
+    let proxy = serve(runtime.app()).await;
+    let client = client();
+
+    let huge = format!("start\n{}end\n", "noisy gemini tool output\n".repeat(80));
+    let payload = json!({
+        "contents": [
+            {
+                "role": "model",
+                "parts": [{
+                    "functionCall": { "name": "run_shell_command", "args": { "command": "cargo test" } }
+                }]
+            },
+            {
+                "role": "user",
+                "parts": [{
+                    "functionResponse": { "name": "run_shell_command", "response": { "output": huge } }
+                }]
+            }
+        ]
+    });
+
+    // 1) Stream request fails over from 429 primary to backup, maps model, strips ?key=, compresses output.
+    let resp =
+        client
+            .post(proxy.url(
+                "/v1beta/models/gemini-2.5-pro:streamGenerateContent?key=client-secret&alt=sse",
+            ))
+            .header("content-type", "application/json")
+            .body(payload.to_string())
+            .send()
+            .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sse_text = resp.text().await?;
+    assert!(sse_text.contains("\"finishReason\":\"STOP\""), "{sse_text}");
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+
+    // 2) countTokens forwards cleanly without counting as inference.
+    let count = client
+        .post(proxy.url("/v1beta/models/gemini-2.5-pro:countTokens"))
+        .header("content-type", "application/json")
+        .body(payload.to_string())
+        .send()
+        .await?;
+    assert_eq!(count.status(), StatusCode::OK);
+    let count_json: Value = serde_json::from_slice(&count.bytes().await?)?;
+    assert_eq!(count_json["totalTokens"], 321);
+
+    // 3) GET /v1beta/models lists models from Gemini upstream.
+    let models = client
+        .get(proxy.url("/v1beta/models?key=client-secret&pageSize=5"))
+        .send()
+        .await?;
+    assert_eq!(models.status(), StatusCode::OK);
+    let models_json: Value = serde_json::from_slice(&models.bytes().await?)?;
+    assert_eq!(models_json["goog_key"], "backup-gemini-key");
+    assert_eq!(models_json["query"], "pageSize=5");
+
+    // 4) Unsupported Gemini action returns 404.
+    let unknown = client
+        .post(proxy.url("/v1beta/models/gemini-2.5-pro:embedContent"))
+        .body("{}")
+        .send()
+        .await?;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    {
+        let log = observed.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(
+            log[0].uri,
+            "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(log[0].headers["x-goog-api-key"], "backup-gemini-key");
+        let sent_output =
+            log[0].body["contents"][1]["parts"][0]["functionResponse"]["response"]["output"]
+                .as_str()
+                .unwrap();
+        assert!(sent_output.len() < huge.len(), "{sent_output}");
+        assert!(sent_output.contains("Slim omitted"), "{sent_output}");
+        assert_eq!(log[1].uri, "/v1beta/models/gemini-2.5-flash:countTokens");
+    }
+
+    telemetry.shutdown().await;
+    tokio::task::spawn_blocking(move || writer.join().unwrap()).await?;
+
+    let db = rusqlite::Connection::open(db_path)?;
+    let (protocol, model, input_tokens, output_tokens, cache_read, cost, blobs): (
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        Option<f64>,
+        Option<String>,
+    ) = db.query_row(
+        "SELECT protocol, model, input_tokens, output_tokens, cache_read_input_tokens, cost_usd, blob_paths
+         FROM requests WHERE failed = 0",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        },
+    )?;
+    assert_eq!(protocol, "gemini");
+    assert_eq!(model, "gemini-2.5-flash");
+    assert_eq!((input_tokens, output_tokens, cache_read), (1200, 190, 800));
+    assert!(cost.unwrap() > 0.0);
+    let parsed_blobs: Vec<String> = serde_json::from_str(&blobs.unwrap())?;
+    assert_eq!(parsed_blobs.len(), 1);
+    assert!(std::path::Path::new(&parsed_blobs[0]).is_file());
+    Ok(())
+}

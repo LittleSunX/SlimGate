@@ -28,6 +28,7 @@ pub struct StatsSummary {
     pub cache_read: u64,
     pub cache_hit_ratio_pct: Option<f64>,
     pub channels: Vec<ChannelStats>,
+    pub models: Vec<ModelStats>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -37,6 +38,17 @@ pub struct ChannelStats {
     pub failed: u64,
     pub cancelled: u64,
     pub p95_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelStats {
+    pub model: String,
+    pub attempts: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read: u64,
+    pub cost_usd: Option<f64>,
+    pub estimated_savings_usd: Option<f64>,
 }
 
 pub fn read_stats(db_path: &Path, scope: &StatsScope) -> Result<Option<StatsSummary>> {
@@ -159,6 +171,33 @@ pub fn read_stats(db_path: &Path, scope: &StatsScope) -> Result<Option<StatsSumm
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(channel_query);
+
+    let mut model_query = transaction.prepare(&format!(
+        "SELECT model, COUNT(*),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cache_read_input_tokens), 0),
+                SUM(cost_usd),
+                SUM(estimated_savings_usd)
+         FROM requests WHERE {filter}
+         GROUP BY model
+         ORDER BY COALESCE(SUM(cost_usd), -1.0) DESC, COUNT(*) DESC, model ASC
+         LIMIT 30"
+    ))?;
+    let models = model_query
+        .query_map([parameter], |row| {
+            Ok(ModelStats {
+                model: row.get(0)?,
+                attempts: row.get(1)?,
+                input_tokens: row.get(2)?,
+                output_tokens: row.get(3)?,
+                cache_read: row.get(4)?,
+                cost_usd: row.get(5)?,
+                estimated_savings_usd: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(model_query);
     transaction.commit()?;
 
     let compression_reduction_pct = (totals.bytes_before > 0).then(|| {
@@ -183,6 +222,7 @@ pub fn read_stats(db_path: &Path, scope: &StatsScope) -> Result<Option<StatsSumm
         cache_read: totals.cache_read,
         cache_hit_ratio_pct,
         channels,
+        models,
     }))
 }
 
@@ -322,6 +362,31 @@ pub fn format_stats_report(
             }
         }
     }
+    if !summary.models.is_empty() {
+        lines.push(String::new());
+        lines.push(language.text("Models:", "模型明细：").to_owned());
+        for model in &summary.models {
+            let cost = model.cost_usd.map_or_else(|| "—".into(), format_usd);
+            match language {
+                Language::SimplifiedChinese => lines.push(format!(
+                    "  - {}：{} 次请求 · 花费 {} · 输入 {} / 输出 {}",
+                    model.model,
+                    model.attempts,
+                    cost,
+                    format_u64(model.input_tokens),
+                    format_u64(model.output_tokens)
+                )),
+                Language::English => lines.push(format!(
+                    "  - {}: {} attempts · spend {} · in {} / out {}",
+                    model.model,
+                    model.attempts,
+                    cost,
+                    format_u64(model.input_tokens),
+                    format_u64(model.output_tokens)
+                )),
+            }
+        }
+    }
     lines.join("\n")
 }
 
@@ -377,6 +442,9 @@ mod tests {
         assert_eq!(today.estimated_tokens_saved, 2000);
         assert_eq!(today.channels.len(), 1);
         assert_eq!(today.channels[0].p95_ms, Some(500));
+        assert_eq!(today.models.len(), 1);
+        assert_eq!(today.models[0].model, "deepseek-v4-pro");
+        assert!((today.models[0].cost_usd.unwrap() - 0.012).abs() < 1e-12);
 
         let week = read_stats(&db, &StatsScope::Days(7))?.unwrap();
         assert_eq!(week.attempts, 3);

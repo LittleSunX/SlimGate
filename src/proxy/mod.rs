@@ -9,7 +9,7 @@ use arc_swap::ArcSwap;
 use axum::{
     Json, Router,
     body::{Body, Bytes, HttpBody},
-    extract::{DefaultBodyLimit, FromRequest, OriginalUri, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, OriginalUri, Path as AxumPath, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -100,6 +100,15 @@ impl Runtime {
             };
             app = app.route(endpoint.path(), route);
         }
+        app = app
+            .route(
+                "/v1beta/models/{model_action}",
+                post(|state, uri, path, request| forward_gemini(state, uri, path, request, true)),
+            )
+            .route(
+                "/v1/models/{model_action}",
+                post(|state, uri, path, request| forward_gemini(state, uri, path, request, false)),
+            );
         app.layer(DefaultBodyLimit::max(REQUEST_BODY_LIMIT))
             .with_state(self.clone())
     }
@@ -150,6 +159,7 @@ struct GatewayBody {
     model: String,
     baseline: Bytes,
     compression: Option<(usize, usize)>,
+    blob_paths: Vec<String>,
     large: bool,
 }
 
@@ -185,6 +195,7 @@ impl GatewayBody {
         snapshot: Arc<Snapshot>,
         bytes: Bytes,
         protocol: Protocol,
+        url_model: Option<String>,
     ) -> Result<Self, BodyError> {
         let large = bytes.len() >= LARGE_JSON;
         let compress = snapshot.config.compression.enabled
@@ -192,7 +203,10 @@ impl GatewayBody {
         let compressor = runtime.compressor.clone();
         let work = move || {
             let mut body = RequestBody::parse(&bytes).map_err(|_| BodyError::Json)?;
-            let model = body.model().ok_or(BodyError::Model)?.to_owned();
+            let model = match url_model {
+                Some(model) => model,
+                None => body.model().ok_or(BodyError::Model)?.to_owned(),
+            };
             let stats = if compress {
                 compressor.compress_with_storage(
                     body.value_mut(),
@@ -214,11 +228,17 @@ impl GatewayBody {
                     usize::try_from(stats.compressed_bytes).unwrap_or(usize::MAX),
                 )
             });
+            let blob_paths = stats
+                .blob_paths
+                .into_iter()
+                .map(|path| path.display().to_string())
+                .collect();
             Ok(Self {
                 parsed: Some(body),
                 model,
                 baseline,
                 compression,
+                blob_paths,
                 large,
             })
         };
@@ -229,8 +249,13 @@ impl GatewayBody {
         }
     }
 
-    async fn for_model(&mut self, runtime: &Runtime, name: &str) -> Result<Bytes, BodyError> {
-        if name == self.model {
+    async fn for_model(
+        &mut self,
+        runtime: &Runtime,
+        name: &str,
+        protocol: Protocol,
+    ) -> Result<Bytes, BodyError> {
+        if protocol == Protocol::Gemini || name == self.model {
             return Ok(self.baseline.clone());
         }
         let mut body = self.parsed.take().ok_or(BodyError::Prepare)?;
@@ -281,6 +306,29 @@ async fn forward(
     request: Request,
     endpoint: Endpoint,
 ) -> Response {
+    forward_request(runtime, uri, request, endpoint, None).await
+}
+
+async fn forward_gemini(
+    State(runtime): State<Arc<Runtime>>,
+    OriginalUri(uri): OriginalUri,
+    AxumPath(model_action): AxumPath<String>,
+    request: Request,
+    v1beta: bool,
+) -> Response {
+    let Some((model, endpoint)) = Endpoint::parse_gemini_action(&model_action, v1beta) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    forward_request(runtime, uri, request, endpoint, Some(model)).await
+}
+
+async fn forward_request(
+    runtime: Arc<Runtime>,
+    uri: Uri,
+    request: Request,
+    endpoint: Endpoint,
+    url_model: Option<String>,
+) -> Response {
     let snapshot = runtime.current.load_full();
     let protocol = endpoint
         .protocol()
@@ -321,13 +369,17 @@ async fn forward(
         if bytes.len() < LARGE_JSON {
             slot = None;
         }
-        match GatewayBody::prepare(&runtime, snapshot.clone(), bytes, protocol).await {
+        match GatewayBody::prepare(&runtime, snapshot.clone(), bytes, protocol, url_model).await {
             Ok(body) => Some(body),
             Err(error) => return error.response(protocol),
         }
     };
     let _slot = slot;
     let compression = body.as_ref().and_then(|body| body.compression);
+    let blob_paths = body
+        .as_ref()
+        .map(|body| body.blob_paths.clone())
+        .unwrap_or_default();
     let session_id = headers
         .get("x-session-id")
         .and_then(|id| id.to_str().ok())
@@ -446,7 +498,10 @@ async fn forward(
         };
         let mut request = runtime
             .client
-            .request(method, upstream_url(provider, upstream_endpoint, &uri))
+            .request(
+                method,
+                upstream_url(provider, upstream_endpoint, &uri, &upstream_model),
+            )
             .headers(upstream_headers(
                 &headers,
                 provider,
@@ -457,7 +512,8 @@ async fn forward(
             let encoded = if is_bridged {
                 body.for_openai_bridge(&runtime, &upstream_model).await
             } else {
-                body.for_model(&runtime, &upstream_model).await
+                body.for_model(&runtime, &upstream_model, upstream_protocol)
+                    .await
             };
             match encoded {
                 Ok(bytes) => request = request.body(bytes),
@@ -479,9 +535,12 @@ async fn forward(
             session_id: session_id.clone(),
             official_provider: matches!(
                 platform,
-                Some(BuiltinPlatform::Anthropic | BuiltinPlatform::OpenAi)
+                Some(
+                    BuiltinPlatform::Anthropic | BuiltinPlatform::OpenAi | BuiltinPlatform::Gemini
+                )
             ),
             builtin_platform: platform,
+            blob_paths: Vec::new(),
         });
         let started = Instant::now();
         let mut pending = telemetry
@@ -512,6 +571,7 @@ async fn forward(
                     metrics.status = Some(status.as_u16());
                     metrics.provider_health = Some(health.into());
                     metrics.compression = compression;
+                    metrics.blob_paths = blob_paths.clone();
                     if status.is_success() && !prepared.event_error {
                         watch.observer =
                             Some(UsageObserver::new(upstream_protocol, prepared.is_sse()));
@@ -583,6 +643,7 @@ async fn forward(
     let final_failure = last_failure.map(|(failure, metrics, was_bridged)| {
         if let Some((telemetry, mut metrics)) = telemetry.zip(metrics) {
             metrics.compression = compression;
+            metrics.blob_paths = blob_paths;
             telemetry.record(metrics);
         }
         (failure, was_bridged)
@@ -644,6 +705,8 @@ fn model_listing_protocol(headers: &HeaderMap, router: &ProviderRouter) -> Proto
     } else if headers.contains_key("openai-organization") || headers.contains_key("openai-project")
     {
         Protocol::OpenAi
+    } else if headers.contains_key("x-goog-api-key") && router.supports_listing(Protocol::Gemini) {
+        Protocol::Gemini
     } else if headers.contains_key("x-api-key") && router.supports_listing(Protocol::Anthropic) {
         Protocol::Anthropic
     } else {
@@ -963,17 +1026,61 @@ async fn prepare(
     Err(Failure::Connection)
 }
 
-fn upstream_url(provider: &Provider, endpoint: Endpoint, uri: &Uri) -> reqwest::Url {
+fn upstream_url(
+    provider: &Provider,
+    endpoint: Endpoint,
+    uri: &Uri,
+    upstream_model: &str,
+) -> reqwest::Url {
     let mut url = provider.base_url.clone();
     let prefix = url.path().trim_end_matches('/');
-    let path = endpoint.path();
     let append_version = provider
         .append_v1
         .unwrap_or_else(|| !prefix.split('/').any(is_version_segment));
-    let suffix = if append_version { path } else { &path[3..] };
-    url.set_path(&format!("{prefix}{suffix}"));
-    url.set_query(uri.query());
+    let full_path = if let Some((v1beta, action)) = endpoint.gemini_action() {
+        let version = if v1beta { "/v1beta" } else { "/v1" };
+        if append_version {
+            format!("{prefix}{version}/models/{upstream_model}:{action}")
+        } else {
+            format!("{prefix}/models/{upstream_model}:{action}")
+        }
+    } else if matches!(endpoint, Endpoint::GeminiModels) {
+        if append_version {
+            format!("{prefix}/v1beta/models")
+        } else {
+            format!("{prefix}/models")
+        }
+    } else {
+        let path = endpoint.path();
+        let suffix = if append_version { path } else { &path[3..] };
+        format!("{prefix}{suffix}")
+    };
+    url.set_path(&full_path);
+    let strip_query_key = provider.protocol == Protocol::Gemini
+        && (!provider.forward_client_auth || provider.api_key.is_some());
+    set_upstream_query(&mut url, uri.query(), strip_query_key);
     url
+}
+
+fn set_upstream_query(url: &mut reqwest::Url, query: Option<&str>, strip_api_key: bool) {
+    let Some(query) = query else {
+        url.set_query(None);
+        return;
+    };
+    url.set_query(Some(query));
+    if !strip_api_key || !url.query_pairs().any(|(name, _)| name == "key") {
+        return;
+    }
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(name, _)| name != "key")
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        url.set_query(None);
+    } else {
+        url.query_pairs_mut().clear().extend_pairs(kept);
+    }
 }
 
 fn is_version_segment(segment: &str) -> bool {
@@ -1029,11 +1136,13 @@ fn upstream_headers(
     if !provider.forward_client_auth || provider.api_key.is_some() {
         headers.remove(header::AUTHORIZATION);
         headers.remove("x-api-key");
+        headers.remove("x-goog-api-key");
     }
     if let Some(key) = &provider.api_key {
         let (header, value) = match provider.protocol {
             Protocol::Anthropic => (HeaderName::from_static("x-api-key"), key.clone()),
             Protocol::OpenAi => (header::AUTHORIZATION, format!("Bearer {key}")),
+            Protocol::Gemini => (HeaderName::from_static("x-goog-api-key"), key.clone()),
         };
         if let Ok(mut value) = HeaderValue::from_str(&value) {
             value.set_sensitive(true);
@@ -1104,6 +1213,22 @@ fn protocol_error(protocol: Protocol, status: StatusCode, kind: &str, message: &
         }
         Protocol::OpenAi => {
             json!({"error": {"message": message, "type": kind, "param": null, "code": null}})
+        }
+        Protocol::Gemini => {
+            let grpc_status = match status {
+                StatusCode::BAD_REQUEST => "INVALID_ARGUMENT",
+                StatusCode::TOO_MANY_REQUESTS => "RESOURCE_EXHAUSTED",
+                StatusCode::SERVICE_UNAVAILABLE => "UNAVAILABLE",
+                StatusCode::GATEWAY_TIMEOUT => "DEADLINE_EXCEEDED",
+                _ => "INTERNAL",
+            };
+            json!({
+                "error": {
+                    "code": status.as_u16(),
+                    "message": message,
+                    "status": grpc_status,
+                }
+            })
         }
     };
     (status, Json(body)).into_response()

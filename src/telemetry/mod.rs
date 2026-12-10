@@ -48,7 +48,8 @@ const SCHEMA: &str = "
         cache_read_input_tokens INTEGER,
         cache_creation_input_tokens INTEGER,
         cost_usd REAL,
-        provider_health TEXT
+        provider_health TEXT,
+        blob_paths TEXT
     );
     CREATE INDEX IF NOT EXISTS requests_recorded_at ON requests(recorded_at);
     CREATE INDEX IF NOT EXISTS requests_provider_recorded_at ON requests(provider, recorded_at);
@@ -83,6 +84,14 @@ pub(crate) fn has_cancelled_column(db: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
+pub(crate) fn has_blob_paths_column(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name='blob_paths')",
+        [],
+        |r| r.get(0),
+    )
+}
+
 pub struct RequestMetrics {
     pub provider: String,
     pub protocol: Protocol,
@@ -97,6 +106,7 @@ pub struct RequestMetrics {
     pub official_provider: bool,
     pub builtin_platform: Option<BuiltinPlatform>,
     pub pricing: Arc<std::collections::BTreeMap<String, ModelPrice>>,
+    pub blob_paths: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -285,6 +295,9 @@ impl Telemetry {
             migration.execute_batch(
                 "ALTER TABLE requests ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0",
             )?;
+        }
+        if !has_blob_paths_column(&migration)? {
+            migration.execute_batch("ALTER TABLE requests ADD COLUMN blob_paths TEXT")?;
         }
         migration.commit()?;
 
@@ -517,8 +530,8 @@ fn write_batch(
             recorded_at, provider, protocol, model, session_id, status, failed, latency_ms,
             bytes_before, bytes_after, estimated_tokens_saved, estimated_savings_usd,
             input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens,
-            cost_usd, provider_health, cancelled
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+            cost_usd, provider_health, cancelled, blob_paths
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
         )?;
         for entry in batch {
             let metrics = &entry.metrics;
@@ -537,12 +550,16 @@ fn write_batch(
                             Some(as_i64(estimated_tokens_saved(before, after))),
                         )
                     });
+            let blob_paths = (!metrics.blob_paths.is_empty())
+                .then(|| serde_json::to_string(&metrics.blob_paths).ok())
+                .flatten();
             insert.execute(params![
                 entry.recorded_at,
                 metrics.provider,
                 match metrics.protocol {
                     Protocol::Anthropic => "anthropic",
                     Protocol::OpenAi => "openai",
+                    Protocol::Gemini => "gemini",
                 },
                 model,
                 metrics.session_id,
@@ -564,6 +581,7 @@ fn write_batch(
                 cost,
                 metrics.provider_health,
                 metrics.outcome == RequestOutcome::Cancelled,
+                blob_paths,
             ])?;
         }
     }
@@ -614,6 +632,7 @@ mod tests {
                 provider_health: None,
                 official_provider: false,
                 builtin_platform: None,
+                blob_paths: Vec::new(),
             });
         }
         telemetry.publish_health(
@@ -669,17 +688,28 @@ mod tests {
                     provider_health: Some("Closed".into()),
                     official_provider: true,
                     builtin_platform: None,
+                    blob_paths: vec!["/tmp/blobs/abc.txt".into()],
                 },
             }],
             &Storage::default(),
         )?;
-        let (id, latency, tokens, cost): (String, i64, i64, f64) = connection.query_row(
-            "SELECT session_id, latency_ms, estimated_tokens_saved, cost_usd FROM requests",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
+        let (id, latency, tokens, cost, blobs): (String, i64, i64, f64, Option<String>) =
+            connection.query_row(
+                "SELECT session_id, latency_ms, estimated_tokens_saved, cost_usd, blob_paths FROM requests",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?;
         assert_eq!((id.as_str(), latency, tokens), ("local-session", 65, 15));
         assert!((cost - 0.00006).abs() < 1e-12);
+        assert_eq!(blobs.as_deref(), Some("[\"/tmp/blobs/abc.txt\"]"));
         Ok(())
     }
 }

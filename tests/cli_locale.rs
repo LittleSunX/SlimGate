@@ -134,4 +134,43 @@ fn compress_cli_supports_dry_run_stdin_context_and_protocol_json() {
     assert_eq!(report["blocks"][0]["call_id"], "toolu_1");
     assert_eq!(report["blocks"][0]["tool_name"], "Bash");
     assert_eq!(report["blocks"][0]["command"], "cargo build");
+
+    // 4) Full Gemini request JSON mode via --protocol gemini
+    let gemini_req = serde_json::json!({
+        "contents": [
+            {"role": "model", "parts": [
+                {"functionCall": {"name": "run_shell_command", "args": {"command": "cargo build"}}}
+            ]},
+            {"role": "user", "parts": [
+                {"functionResponse": {"name": "run_shell_command", "response": {"output": build_log}}}
+            ]}
+        ]
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_slim"))
+        .args([
+            "--lang",
+            "en",
+            "compress",
+            "--protocol",
+            "gemini",
+            "--dry-run",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn slim compress gemini");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(gemini_req.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["changed_blocks"], 1);
+    assert_eq!(report["blocks"][0]["tool_name"], "run_shell_command");
+    assert_eq!(report["blocks"][0]["command"], "cargo build");
 }

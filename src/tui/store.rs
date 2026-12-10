@@ -6,7 +6,9 @@ use rusqlite::{Connection, OpenFlags, ToSql};
 pub(super) struct Dashboard {
     pub totals: Totals,
     pub channels: Vec<Channel>,
+    pub models: Vec<ModelCost>,
     pub recent: Vec<Recent>,
+    pub sessions: Vec<SessionSummary>,
 }
 
 pub(super) struct Totals {
@@ -30,16 +32,44 @@ pub(super) struct Channel {
     pub p95_ms: Option<u64>,
 }
 
+pub(super) struct ModelCost {
+    pub model: String,
+    pub attempts: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read: u64,
+    pub cost_usd: Option<f64>,
+    pub estimated_savings_usd: Option<f64>,
+}
+
 pub(super) struct Recent {
+    pub id: i64,
     pub time: String,
     pub provider: String,
+    pub protocol: String,
     pub model: String,
     pub status: Option<u16>,
     pub failed: bool,
     pub cancelled: bool,
+    pub latency_ms: u64,
     pub bytes_before: u64,
     pub bytes_after: u64,
+    pub estimated_tokens_saved: u64,
+    pub estimated_savings_usd: Option<f64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
     pub session_id: Option<String>,
+    pub blob_paths: Vec<String>,
+}
+
+pub(super) struct SessionSummary {
+    pub session_id: String,
+    pub attempts: u64,
+    pub cost_usd: Option<f64>,
+    pub last_seen: String,
 }
 
 pub(super) struct DashboardReader<'a> {
@@ -90,14 +120,23 @@ fn read_dashboard(database: &mut Connection, session: Option<&str>) -> rusqlite:
     } else {
         "0"
     };
+    let blob_paths = if crate::telemetry::has_blob_paths_column(&transaction)? {
+        "blob_paths"
+    } else {
+        "NULL"
+    };
     let totals = read_totals(&transaction, midnight, session, cancelled)?;
     let channels = read_channels(&transaction, midnight, cancelled)?;
-    let recent = read_recent(&transaction, session, cancelled)?;
+    let models = read_models(&transaction, midnight, session)?;
+    let recent = read_recent(&transaction, session, cancelled, blob_paths)?;
+    let sessions = read_sessions(&transaction)?;
     transaction.commit()?;
     Ok(Dashboard {
         totals,
         channels,
+        models,
         recent,
+        sessions,
     })
 }
 
@@ -196,10 +235,48 @@ fn read_channels(
         .collect()
 }
 
+fn read_models(
+    connection: &Connection,
+    midnight: i64,
+    session: Option<&str>,
+) -> rusqlite::Result<Vec<ModelCost>> {
+    let (filter, parameter): (_, &dyn ToSql) = if session.is_some() {
+        ("session_id = ?1", &session)
+    } else {
+        ("recorded_at >= ?1", &midnight)
+    };
+    let mut query = connection.prepare_cached(&format!(
+        "SELECT model, COUNT(*),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cache_read_input_tokens), 0),
+                SUM(cost_usd),
+                SUM(estimated_savings_usd)
+         FROM requests WHERE {filter}
+         GROUP BY model
+         ORDER BY COALESCE(SUM(cost_usd), -1.0) DESC, COUNT(*) DESC, model ASC
+         LIMIT 30"
+    ))?;
+    query
+        .query_map([parameter], |row| {
+            Ok(ModelCost {
+                model: row.get(0)?,
+                attempts: row.get(1)?,
+                input_tokens: row.get(2)?,
+                output_tokens: row.get(3)?,
+                cache_read: row.get(4)?,
+                cost_usd: row.get(5)?,
+                estimated_savings_usd: row.get(6)?,
+            })
+        })?
+        .collect()
+}
+
 fn read_recent(
     connection: &Connection,
     session: Option<&str>,
     cancelled: &str,
+    blob_paths: &str,
 ) -> rusqlite::Result<Vec<Recent>> {
     let session_parameter: [&dyn ToSql; 1] = [&session];
     let (filter, parameters) = if session.is_some() {
@@ -208,26 +285,71 @@ fn read_recent(
         ("", &[][..])
     };
     let mut query = connection.prepare_cached(&format!(
-        "SELECT COALESCE(strftime('%m-%d %H:%M', recorded_at, 'unixepoch', 'localtime'), '—'),
-                provider, model, status, failed,
-                COALESCE(bytes_before, 0), COALESCE(bytes_after, 0), session_id, {cancelled}
+        "SELECT id,
+                COALESCE(strftime('%m-%d %H:%M', recorded_at, 'unixepoch', 'localtime'), '—'),
+                provider, protocol, model, status, failed, latency_ms,
+                COALESCE(bytes_before, 0), COALESCE(bytes_after, 0),
+                COALESCE(estimated_tokens_saved, 0), estimated_savings_usd,
+                input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+                cost_usd, session_id, {cancelled}, {blob_paths}
          FROM requests {filter} ORDER BY recorded_at DESC, id DESC LIMIT 50",
     ))?;
     query
         .query_map(parameters, |row| {
+            let raw_blobs: Option<String> = row.get(19)?;
             Ok(Recent {
-                time: row.get(0)?,
-                provider: row.get(1)?,
-                model: row.get(2)?,
-                status: row.get(3)?,
-                failed: row.get(4)?,
-                bytes_before: row.get(5)?,
-                bytes_after: row.get(6)?,
-                session_id: row.get(7)?,
-                cancelled: row.get(8)?,
+                id: row.get(0)?,
+                time: row.get(1)?,
+                provider: row.get(2)?,
+                protocol: row.get(3)?,
+                model: row.get(4)?,
+                status: row.get(5)?,
+                failed: row.get(6)?,
+                latency_ms: row.get(7)?,
+                bytes_before: row.get(8)?,
+                bytes_after: row.get(9)?,
+                estimated_tokens_saved: row.get(10)?,
+                estimated_savings_usd: row.get(11)?,
+                input_tokens: row.get(12)?,
+                output_tokens: row.get(13)?,
+                cache_read_input_tokens: row.get(14)?,
+                cache_creation_input_tokens: row.get(15)?,
+                cost_usd: row.get(16)?,
+                session_id: row.get(17)?,
+                cancelled: row.get(18)?,
+                blob_paths: parse_blob_paths(raw_blobs.as_deref()),
             })
         })?
         .collect()
+}
+
+fn read_sessions(connection: &Connection) -> rusqlite::Result<Vec<SessionSummary>> {
+    let mut query = connection.prepare_cached(
+        "SELECT session_id, COUNT(*), SUM(cost_usd),
+                COALESCE(strftime('%m-%d %H:%M', MAX(recorded_at), 'unixepoch', 'localtime'), '—')
+         FROM requests
+         WHERE session_id IS NOT NULL AND session_id != ''
+         GROUP BY session_id
+         ORDER BY MAX(recorded_at) DESC, MAX(id) DESC
+         LIMIT 30",
+    )?;
+    query
+        .query_map([], |row| {
+            Ok(SessionSummary {
+                session_id: row.get(0)?,
+                attempts: row.get(1)?,
+                cost_usd: row.get(2)?,
+                last_seen: row.get(3)?,
+            })
+        })?
+        .collect()
+}
+
+fn parse_blob_paths(raw: Option<&str>) -> Vec<String> {
+    let Some(text) = raw else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(text).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -237,7 +359,7 @@ mod tests {
     use rusqlite::{config::DbConfig, params};
 
     #[test]
-    fn reads_live_channels_daily_p95_and_session_from_wal_without_shared_memory() -> Result<()> {
+    fn reads_live_channels_models_sessions_blobs_and_handles_legacy_schema() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("telemetry.sqlite3");
         let (telemetry, writer) = Telemetry::start(&path)?;
@@ -248,17 +370,30 @@ mod tests {
             database.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
             for latency in 1..=20 {
                 let session = if latency % 2 == 0 { "target" } else { "other" };
-                database.execute("INSERT INTO requests (recorded_at,provider,protocol,model,session_id,failed,latency_ms) VALUES (unixepoch(),'live','openai','gpt',?1,?2,?3)", params![session, latency == 20, latency])?;
+                let blobs = if latency == 2 {
+                    Some(r#"["/tmp/.slim/blobs/a1b2.txt"]"#)
+                } else {
+                    None
+                };
+                database.execute(
+                    "INSERT INTO requests (
+                        recorded_at, provider, protocol, model, session_id, failed, latency_ms,
+                        input_tokens, output_tokens, cost_usd, blob_paths
+                    ) VALUES (unixepoch(), 'live', 'openai', 'gpt', ?1, ?2, ?3, 100, 20, 0.005, ?4)",
+                    params![session, latency == 20, latency, blobs],
+                )?;
             }
-            database.execute_batch("INSERT INTO requests (recorded_at,provider,protocol,model,failed,latency_ms) VALUES
-                    (unixepoch(),'offline','openai','gpt',1,70),
-                    (unixepoch(),'offline','openai','gpt',0,20),
-                    (unixepoch() - 172800,'removed','openai','gpt',0,999);
+            database.execute_batch(
+                "INSERT INTO requests (recorded_at,provider,protocol,model,failed,latency_ms,cost_usd) VALUES
+                    (unixepoch(),'offline','openai','gpt-mini',1,70,NULL),
+                    (unixepoch(),'offline','openai','gpt-mini',0,20,0.001),
+                    (unixepoch() - 172800,'removed','openai','gpt',0,999,0.02);
                 INSERT INTO live_provider_health VALUES
                     ('alive','live','closed',CAST(unixepoch('subsec') * 1000 AS INTEGER) + 60000),
                     ('older','live','open',CAST(unixepoch('subsec') * 1000 AS INTEGER) + 30000),
                     ('alive','idle','half-open',CAST(unixepoch('subsec') * 1000 AS INTEGER) + 60000),
-                    ('dead','offline','open',1), ('dead','removed','open',1);")?;
+                    ('dead','offline','open',1), ('dead','removed','open',1);",
+            )?;
             database.execute(
                 "INSERT INTO requests (recorded_at,provider,protocol,model,failed,cancelled,latency_ms,input_tokens)
                  VALUES (unixepoch(),'live','openai','interrupted',0,1,9999,500)",
@@ -279,6 +414,15 @@ mod tests {
         assert_eq!(data.totals.attempts, 10);
         assert_eq!(data.recent.len(), 10);
         assert_eq!(data.channels.len(), 3);
+        assert_eq!(data.models.len(), 1);
+        assert_eq!(data.models[0].model, "gpt");
+        assert!((data.models[0].cost_usd.unwrap() - 0.05).abs() < 1e-12);
+        assert_eq!(data.sessions.len(), 2);
+        assert!(
+            data.recent
+                .iter()
+                .any(|request| request.blob_paths == ["/tmp/.slim/blobs/a1b2.txt"])
+        );
         let idle = &data.channels[0];
         assert_eq!(idle.provider, "idle");
         assert_eq!(idle.health.as_deref(), Some("half-open"));
@@ -300,6 +444,8 @@ mod tests {
         let today = reader.read(None)?.unwrap();
         assert_eq!(today.totals.attempts, 24);
         assert_eq!(today.totals.unpriced, 0);
+        assert!(today.models.len() >= 2);
+        assert_eq!(today.models[0].model, "gpt");
         assert!(
             today
                 .recent
@@ -309,7 +455,9 @@ mod tests {
                     && !request.failed)
         );
         Connection::open(&path)?.execute_batch(
-            "DROP TABLE live_provider_health; ALTER TABLE requests DROP COLUMN cancelled;",
+            "DROP TABLE live_provider_health;
+             ALTER TABLE requests DROP COLUMN cancelled;
+             ALTER TABLE requests DROP COLUMN blob_paths;",
         )?;
         let history = reader.read(None)?.unwrap();
         assert_eq!(history.channels.len(), 2);
@@ -319,12 +467,18 @@ mod tests {
                 .iter()
                 .all(|channel| channel.health.is_none())
         );
+        assert!(
+            history
+                .recent
+                .iter()
+                .all(|request| request.blob_paths.is_empty())
+        );
         let (telemetry, writer) = Telemetry::start(&path)?;
         drop(telemetry);
         writer.join().unwrap();
-        assert!(crate::telemetry::has_cancelled_column(&Connection::open(
-            &path
-        )?)?);
+        let reopened = Connection::open(&path)?;
+        assert!(crate::telemetry::has_cancelled_column(&reopened)?);
+        assert!(crate::telemetry::has_blob_paths_column(&reopened)?);
         Ok(())
     }
 }

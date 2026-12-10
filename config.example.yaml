@@ -59,10 +59,19 @@ providers:
   #   append_v1: true
   #   api_key: "${OPENAI_API_KEY}"
 
+  # - name: gemini-main
+  #   protocol: gemini
+  #   base_url: "https://generativelanguage.googleapis.com"
+  #   api_key: "${GEMINI_API_KEY}"
+
 routes:
   - match_model: "claude-*"
     strategy: swrr_with_fallback
     providers: [anthropic-main]
+
+  # - match_model: "gemini-*"
+  #   strategy: swrr_with_fallback
+  #   providers: [gemini-main]
 
   # - match_model: "*"
   #   strategy: swrr_with_fallback

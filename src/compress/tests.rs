@@ -819,3 +819,113 @@ fn compacts_grep_and_glob_results_with_common_prefix_and_folding() {
     assert!(grep_out.contains("match lines across"), "{grep_out}");
     assert!(grep_report.compressed_bytes * 2 < grep_report.original_bytes);
 }
+
+#[test]
+fn compresses_gemini_function_response_with_context_and_records_blob_paths() {
+    let temp = tempdir().unwrap();
+    let compressor = Compressor::new(temp.path());
+    let mut build_log = String::new();
+    for idx in 0..30 {
+        build_log.push_str(&format!("   Compiling dep-crate-{idx:02} v1.0.0\n"));
+    }
+    build_log.push_str("error[E0425]: cannot find value `x`\n");
+    let huge_output = format!(
+        "head marker\n{}tail marker\n",
+        "verbose line from shell tool\n".repeat(120)
+    );
+    let config = Compression {
+        enabled: true,
+        structured_min_chars: 200,
+        min_chars: 1_500,
+        save_overflow_blobs: true,
+        rules: vec!["collapse_build_logs".into(), "head_tail_truncate".into()],
+    };
+    let make_request = || {
+        json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{ "text": huge_output }]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "name": "run_shell_command",
+                                "args": { "command": "cargo build" }
+                            }
+                        },
+                        {
+                            "functionCall": {
+                                "name": "read_file",
+                                "args": { "path": "src/main.rs" }
+                            }
+                        },
+                        {
+                            "functionCall": {
+                                "id": "call-huge",
+                                "name": "run_shell_command",
+                                "args": { "command": "dump-logs" }
+                            }
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionResponse": {
+                                "name": "run_shell_command",
+                                "response": { "output": build_log }
+                            }
+                        },
+                        {
+                            "functionResponse": {
+                                "name": "read_file",
+                                "response": { "output": build_log }
+                            }
+                        },
+                        {
+                            "functionResponse": {
+                                "id": "call-huge",
+                                "name": "run_shell_command",
+                                "response": { "output": huge_output }
+                            }
+                        }
+                    ]
+                }
+            ]
+        })
+    };
+
+    let mut first = make_request();
+    let stats = compressor.compress(&mut first, Protocol::Gemini, &config);
+    assert_eq!(stats.changed_blocks, 2);
+    assert_eq!(stats.blob_paths.len(), 1);
+    assert!(stats.blob_paths[0].is_file());
+    // User prompt is never modified.
+    assert_eq!(first["contents"][0]["parts"][0]["text"], huge_output);
+    // Build log from run_shell_command is collapsed.
+    let collapsed = first["contents"][2]["parts"][0]["functionResponse"]["response"]["output"]
+        .as_str()
+        .unwrap();
+    assert!(collapsed.len() < build_log.len(), "{collapsed}");
+    assert!(collapsed.contains("error[E0425]"), "{collapsed}");
+    // read_file is protected from build-log folding below min_chars.
+    assert_eq!(
+        first["contents"][2]["parts"][1]["functionResponse"]["response"]["output"],
+        build_log
+    );
+    // Huge output triggers head_tail_truncate and embeds the recorded blob path.
+    let truncated = first["contents"][2]["parts"][2]["functionResponse"]["response"]["output"]
+        .as_str()
+        .unwrap();
+    assert!(truncated.contains(&stats.blob_paths[0].display().to_string()));
+
+    // Cache hit replay produces identical bytes and identical blob_paths.
+    let mut replay = make_request();
+    let replay_stats = compressor.compress(&mut replay, Protocol::Gemini, &config);
+    assert_eq!(replay, first);
+    assert_eq!(replay_stats, stats);
+}

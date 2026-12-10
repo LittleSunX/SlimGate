@@ -10,10 +10,12 @@ use std::{
 use anyhow::{Context, Result};
 use reqwest::Url;
 use serde_json::{Map, Value, json};
+use slim::config::Protocol;
 use tempfile::TempPath;
 
 pub const OFFICIAL_ANTHROPIC_URL: &str = "https://api.anthropic.com";
 pub const OFFICIAL_OPENAI_URL: &str = "https://api.openai.com";
+pub const OFFICIAL_GEMINI_URL: &str = "https://generativelanguage.googleapis.com";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DiscoveredUpstreams {
@@ -21,8 +23,11 @@ pub struct DiscoveredUpstreams {
     pub anthropic_source: Option<String>,
     pub openai_url: String,
     pub openai_source: Option<String>,
+    pub gemini_url: String,
+    pub gemini_source: Option<String>,
     pub has_anthropic_key: bool,
     pub has_openai_key: bool,
+    pub has_gemini_key: bool,
 }
 
 pub struct WrapLaunch {
@@ -32,6 +37,15 @@ pub struct WrapLaunch {
 }
 
 pub fn discover_upstreams() -> DiscoveredUpstreams {
+    let opencode = read_opencode_config();
+    let opencode_for = |protocol: Protocol| {
+        opencode.as_ref().and_then(|(path, config)| {
+            config
+                .first_for_protocol(protocol)
+                .map(|url| (url.to_owned(), path.display().to_string()))
+        })
+    };
+
     let claude_url = claude_settings_path()
         .and_then(|path| fs::read_to_string(&path).ok().map(|raw| (path, raw)))
         .and_then(|(path, raw)| {
@@ -46,6 +60,7 @@ pub fn discover_upstreams() -> DiscoveredUpstreams {
                 .map(|url| (url, name.to_owned()))
         });
     let (anthropic_url, anthropic_source) = claude_url
+        .or_else(|| opencode_for(Protocol::Anthropic))
         .or(env_anthropic)
         .filter(|(url, _)| !is_official_url(url, OFFICIAL_ANTHROPIC_URL))
         .map_or_else(
@@ -74,10 +89,31 @@ pub fn discover_upstreams() -> DiscoveredUpstreams {
         });
     let (openai_url, openai_source) = codex_url
         .or(aider_url)
+        .or_else(|| opencode_for(Protocol::OpenAi))
         .or(env_openai)
         .filter(|(url, _)| !is_official_url(url, OFFICIAL_OPENAI_URL))
         .map_or_else(
             || (OFFICIAL_OPENAI_URL.to_owned(), None),
+            |(url, source)| (url, Some(source)),
+        );
+
+    let env_gemini = [
+        "GOOGLE_GEMINI_BASE_URL",
+        "GEMINI_API_BASE",
+        "GOOGLE_GENERATIVE_AI_BASE_URL",
+    ]
+    .into_iter()
+    .find_map(|name| {
+        env::var(name)
+            .ok()
+            .and_then(|raw| sanitize_upstream_url(&raw))
+            .map(|url| (url, name.to_owned()))
+    });
+    let (gemini_url, gemini_source) = opencode_for(Protocol::Gemini)
+        .or(env_gemini)
+        .filter(|(url, _)| !is_official_gemini_url(url))
+        .map_or_else(
+            || (OFFICIAL_GEMINI_URL.to_owned(), None),
             |(url, source)| (url, Some(source)),
         );
 
@@ -86,8 +122,11 @@ pub fn discover_upstreams() -> DiscoveredUpstreams {
         anthropic_source,
         openai_url,
         openai_source,
+        gemini_url,
+        gemini_source,
         has_anthropic_key: has_env_value("ANTHROPIC_API_KEY"),
         has_openai_key: has_env_value("OPENAI_API_KEY"),
+        has_gemini_key: has_env_value("GEMINI_API_KEY") || has_env_value("GOOGLE_API_KEY"),
     }
 }
 
@@ -98,17 +137,21 @@ pub fn prepare_wrap_launch(
     data_dir: &Path,
 ) -> Result<WrapLaunch> {
     let openai_base = format!("{base}/v1");
+    let gemini_v1beta = format!("{base}/v1beta");
     let no_proxy = loopback_no_proxy(
         env::var("NO_PROXY")
             .ok()
             .or_else(|| env::var("no_proxy").ok())
             .as_deref(),
     );
-    let env_vars = vec![
+    let mut env_vars = vec![
         ("ANTHROPIC_BASE_URL".into(), base.to_owned()),
         ("ANTHROPIC_API_BASE".into(), base.to_owned()),
         ("OPENAI_BASE_URL".into(), openai_base.clone()),
         ("OPENAI_API_BASE".into(), openai_base.clone()),
+        ("GOOGLE_GEMINI_BASE_URL".into(), base.to_owned()),
+        ("GEMINI_API_BASE".into(), base.to_owned()),
+        ("GOOGLE_GENERATIVE_AI_BASE_URL".into(), gemini_v1beta),
         ("NO_PROXY".into(), no_proxy.clone()),
         ("no_proxy".into(), no_proxy),
     ];
@@ -130,6 +173,15 @@ pub fn prepare_wrap_launch(
             env: env_vars,
             _temp_files: Vec::new(),
         });
+    }
+
+    if is_agent_command(program, "opencode")
+        && should_inject_opencode_config(args)
+        && !has_env_value("OPENCODE_CONFIG_CONTENT")
+        && let Some((_, config)) = read_opencode_config()
+        && let Some(content) = build_opencode_override_json(&config, base)
+    {
+        env_vars.push(("OPENCODE_CONFIG_CONTENT".into(), content));
     }
 
     Ok(WrapLaunch {
@@ -197,10 +249,61 @@ fn aider_config_path() -> Option<PathBuf> {
     Some(home_dir()?.join(".aider.conf.yml"))
 }
 
+fn opencode_config_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(explicit) = env::var_os("OPENCODE_CONFIG").filter(|v| !v.is_empty()) {
+        paths.push(PathBuf::from(explicit));
+    }
+    let mut dirs = Vec::new();
+    if let Some(dir) = env::var_os("OPENCODE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(dir));
+    }
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(xdg).join("opencode"));
+    }
+    if let Some(home) = home_dir() {
+        dirs.push(home.join(".config").join("opencode"));
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(appdata).join("opencode"));
+    }
+    for dir in dirs {
+        for filename in ["opencode.jsonc", "opencode.json"] {
+            let candidate = dir.join(filename);
+            if !paths.contains(&candidate) {
+                paths.push(candidate);
+            }
+        }
+    }
+    paths
+}
+
+fn read_opencode_config() -> Option<(PathBuf, OpenCodeConfig)> {
+    for path in opencode_config_paths() {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(config) = extract_opencode_config(&raw)
+            && !config.providers.is_empty()
+        {
+            return Some((path, config));
+        }
+    }
+    None
+}
+
 fn is_official_url(url: &str, official: &str) -> bool {
     let normalized = url.trim_end_matches('/');
     normalized.eq_ignore_ascii_case(official)
         || normalized.eq_ignore_ascii_case(&format!("{official}/v1"))
+}
+
+fn is_official_gemini_url(url: &str) -> bool {
+    let normalized = url.trim_end_matches('/');
+    normalized.eq_ignore_ascii_case(OFFICIAL_GEMINI_URL)
+        || normalized.eq_ignore_ascii_case(&format!("{OFFICIAL_GEMINI_URL}/v1beta"))
+        || normalized.eq_ignore_ascii_case(&format!("{OFFICIAL_GEMINI_URL}/v1"))
 }
 
 fn sanitize_upstream_url(raw: &str) -> Option<String> {
@@ -344,6 +447,233 @@ fn extract_aider_base_url(content: &str) -> Option<String> {
     let parsed: yaml_serde::Value = yaml_serde::from_str(content).ok()?;
     let raw = parsed.get("openai-api-base")?.as_str()?;
     sanitize_upstream_url(raw)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OpenCodeProvider {
+    id: String,
+    protocol: Protocol,
+    base_url: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct OpenCodeConfig {
+    providers: Vec<OpenCodeProvider>,
+}
+
+impl OpenCodeConfig {
+    fn first_for_protocol(&self, protocol: Protocol) -> Option<&str> {
+        self.providers
+            .iter()
+            .find(|provider| provider.protocol == protocol)
+            .map(|provider| provider.base_url.as_str())
+    }
+}
+
+fn extract_opencode_config(content: &str) -> Option<OpenCodeConfig> {
+    let stripped = strip_jsonc(content);
+    let parsed: Value = serde_json::from_str(&stripped).ok()?;
+    let active_provider = parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(|model| model.split_once('/'))
+        .map(|(provider, _)| provider.trim().to_owned())
+        .filter(|provider| !provider.is_empty());
+
+    let providers_obj = parsed
+        .get("provider")
+        .or_else(|| parsed.get("providers"))
+        .and_then(Value::as_object)?;
+
+    let mut providers = Vec::new();
+    for (id, entry) in providers_obj {
+        let Some(raw_url) = entry
+            .get("options")
+            .and_then(|options| {
+                options
+                    .get("baseURL")
+                    .or_else(|| options.get("baseUrl"))
+                    .or_else(|| options.get("base_url"))
+            })
+            .or_else(|| {
+                entry
+                    .get("baseURL")
+                    .or_else(|| entry.get("baseUrl"))
+                    .or_else(|| entry.get("base_url"))
+            })
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Some(base_url) = sanitize_upstream_url(raw_url) else {
+            continue;
+        };
+        let npm = entry.get("npm").and_then(Value::as_str);
+        let protocol = classify_opencode_protocol(id, npm, &base_url);
+        providers.push(OpenCodeProvider {
+            id: id.clone(),
+            protocol,
+            base_url,
+        });
+    }
+
+    if let Some(ref active) = active_provider
+        && let Some(pos) = providers.iter().position(|p| p.id == *active)
+    {
+        let chosen = providers.remove(pos);
+        providers.insert(0, chosen);
+    }
+
+    Some(OpenCodeConfig { providers })
+}
+
+fn classify_opencode_protocol(id: &str, npm: Option<&str>, base_url: &str) -> Protocol {
+    if let Some(package) = npm {
+        let lower = package.to_ascii_lowercase();
+        if lower.contains("anthropic") {
+            return Protocol::Anthropic;
+        }
+        if lower.contains("google") {
+            return Protocol::Gemini;
+        }
+        if lower.contains("openai") {
+            return Protocol::OpenAi;
+        }
+    }
+    let id_lower = id.to_ascii_lowercase();
+    let url_lower = base_url.to_ascii_lowercase();
+    if id_lower == "anthropic" || url_lower.contains("/anthropic") {
+        Protocol::Anthropic
+    } else if matches!(id_lower.as_str(), "google" | "gemini" | "google-vertex")
+        || (url_lower.contains("generativelanguage.googleapis.com")
+            && !url_lower.contains("/openai"))
+    {
+        Protocol::Gemini
+    } else {
+        Protocol::OpenAi
+    }
+}
+
+fn strip_jsonc(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            no_comments.push(byte);
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            no_comments.push(byte);
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'/' {
+            index += 2;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if byte == b'/' && index + 1 < bytes.len() && bytes[index + 1] == b'*' {
+            index += 2;
+            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
+                index += 1;
+            }
+            index = (index + 2).min(bytes.len());
+            continue;
+        }
+        no_comments.push(byte);
+        index += 1;
+    }
+
+    let mut cleaned = Vec::with_capacity(no_comments.len());
+    in_string = false;
+    escaped = false;
+    for (idx, &byte) in no_comments.iter().enumerate() {
+        if in_string {
+            cleaned.push(byte);
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            cleaned.push(byte);
+            continue;
+        }
+        if byte == b',' {
+            let next_non_ws = no_comments[idx + 1..]
+                .iter()
+                .find(|&&b| !b.is_ascii_whitespace());
+            if matches!(next_non_ws, Some(b'}' | b']')) {
+                continue;
+            }
+        }
+        cleaned.push(byte);
+    }
+    String::from_utf8(cleaned).unwrap_or_else(|_| input.to_owned())
+}
+
+fn should_inject_opencode_config(args: &[OsString]) -> bool {
+    if let Some(first) = args.first().and_then(|arg| arg.to_str())
+        && matches!(
+            first,
+            "auth" | "completion" | "help" | "mcp" | "models" | "uninstall" | "upgrade"
+        )
+    {
+        return false;
+    }
+    for arg in args {
+        let Some(text) = arg.to_str() else { continue };
+        if text == "--" {
+            break;
+        }
+        if matches!(text, "-h" | "--help" | "-v" | "-V" | "--version") {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_opencode_override_json(config: &OpenCodeConfig, base: &str) -> Option<String> {
+    if config.providers.is_empty() {
+        return None;
+    }
+    let mut providers = Map::new();
+    for provider in &config.providers {
+        let slim_url = match provider.protocol {
+            Protocol::Anthropic | Protocol::OpenAi => format!("{base}/v1"),
+            Protocol::Gemini => format!("{base}/v1beta"),
+        };
+        providers.insert(
+            provider.id.clone(),
+            json!({
+                "options": {
+                    "baseURL": slim_url
+                }
+            }),
+        );
+    }
+    serde_json::to_string(&json!({ "provider": providers })).ok()
 }
 
 fn should_inject_claude_settings(args: &[OsString]) -> bool {
@@ -739,6 +1069,73 @@ base_url = "https://api.deepseek.com/v1"
         let no_config =
             prepare_codex_args(&[OsString::from("fix")], "http://127.0.0.1:45678/v1", None);
         assert_eq!(no_config, vec![OsString::from("fix")]);
+    }
+
+    #[test]
+    fn extracts_opencode_jsonc_upstreams_and_builds_non_invasive_override() {
+        let jsonc = r#"{
+            // OpenCode supports JSONC comments and trailing commas
+            "model": "deepseek/deepseek-v4-pro",
+            "provider": {
+                "anthropic": {
+                    "npm": "@ai-sdk/anthropic",
+                    "options": {
+                        "baseURL": "https://relay.example.com/anthropic/",
+                    },
+                },
+                "deepseek": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "options": {
+                        "baseURL": "https://api.deepseek.com/v1",
+                    },
+                },
+                /* Gemini native provider */
+                "google": {
+                    "npm": "@ai-sdk/google",
+                    "options": {
+                        "baseURL": "https://gemini-relay.example.com/v1beta",
+                    },
+                },
+                "local-ignored": {
+                    "options": {
+                        "baseURL": "http://127.0.0.1:8787/v1",
+                    },
+                },
+            },
+        }"#;
+        let parsed = extract_opencode_config(jsonc).expect("parse OpenCode JSONC");
+        assert_eq!(parsed.providers[0].id, "deepseek");
+        assert_eq!(
+            parsed.first_for_protocol(Protocol::Anthropic),
+            Some("https://relay.example.com/anthropic")
+        );
+        assert_eq!(
+            parsed.first_for_protocol(Protocol::OpenAi),
+            Some("https://api.deepseek.com/v1")
+        );
+        assert_eq!(
+            parsed.first_for_protocol(Protocol::Gemini),
+            Some("https://gemini-relay.example.com/v1beta")
+        );
+        assert!(parsed.providers.iter().all(|p| p.id != "local-ignored"));
+
+        let override_str = build_opencode_override_json(&parsed, "http://127.0.0.1:45678").unwrap();
+        let override_json: Value = serde_json::from_str(&override_str).unwrap();
+        assert_eq!(
+            override_json["provider"]["deepseek"]["options"]["baseURL"],
+            "http://127.0.0.1:45678/v1"
+        );
+        assert_eq!(
+            override_json["provider"]["anthropic"]["options"]["baseURL"],
+            "http://127.0.0.1:45678/v1"
+        );
+        assert_eq!(
+            override_json["provider"]["google"]["options"]["baseURL"],
+            "http://127.0.0.1:45678/v1beta"
+        );
+        assert!(!should_inject_opencode_config(&[OsString::from("--help")]));
+        assert!(!should_inject_opencode_config(&[OsString::from("auth")]));
+        assert!(should_inject_opencode_config(&[OsString::from(".")]));
     }
 
     #[test]

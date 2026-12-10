@@ -5,7 +5,7 @@ mod tests;
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
@@ -42,11 +42,12 @@ const MAX_COMMAND_CONTEXT_CHARS: usize = 512;
 
 type DigestKey = [u8; 32];
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CompressionStats {
     pub original_bytes: u64,
     pub compressed_bytes: u64,
     pub changed_blocks: u64,
+    pub blob_paths: Vec<PathBuf>,
 }
 
 impl CompressionStats {
@@ -121,6 +122,8 @@ impl RuleContext<'_> {
                     | "search_files"
                     | "list_files"
                     | "list_dir"
+                    | "list_directory"
+                    | "search_file_content"
                     | "ripgrep"
                     | "rg"
                     | "fd"
@@ -462,9 +465,16 @@ impl Compressor {
             };
             let tool_context = contexts.get(id).unwrap_or(&empty);
             stats.original_bytes += original.len() as u64;
-            if let Some(rewritten) = self.rewrite(id, original, tool_context, &pipeline, storage) {
+            if let Some((rewritten, blob_path)) =
+                self.rewrite(id, original, tool_context, &pipeline, storage)
+            {
                 stats.compressed_bytes += rewritten.len() as u64;
                 stats.changed_blocks += 1;
+                if let Some(path) = blob_path
+                    && !stats.blob_paths.contains(&path)
+                {
+                    stats.blob_paths.push(path);
+                }
                 *value = Value::String(rewritten.to_string());
             } else {
                 stats.compressed_bytes += original.len() as u64;
@@ -480,7 +490,7 @@ impl Compressor {
         tool_context: &ToolCallContext,
         pipeline: &Pipeline,
         storage: &Storage,
-    ) -> Option<Arc<str>> {
+    ) -> Option<(Arc<str>, Option<PathBuf>)> {
         let entry_threshold = pipeline.entry_threshold()?;
         if input.len() <= entry_threshold || input.chars().nth(entry_threshold).is_none() {
             return None;
@@ -507,15 +517,27 @@ impl Compressor {
         };
         let memory_hit = self.memory.lock().get(&key).cloned();
         match memory_hit {
-            Some(Some(cached)) if available(&cached) => return Some(cached.text),
+            Some(Some(cached)) if available(&cached) => {
+                let used_blob = if cached.requires_snapshot {
+                    blob_path.clone()
+                } else {
+                    None
+                };
+                return Some((cached.text, used_blob));
+            }
             Some(None) => return None,
             _ => {}
         }
 
         if let Some(cached) = self.store.read_cache(&key, storage).filter(available) {
             let output = Arc::clone(&cached.text);
+            let used_blob = if cached.requires_snapshot {
+                blob_path.clone()
+            } else {
+                None
+            };
             self.memory.lock().put(key, Some(cached));
-            return Some(output);
+            return Some((output, used_blob));
         }
 
         let context = RuleContext {
@@ -569,7 +591,8 @@ impl Compressor {
             }
             self.memory.lock().put(key, Some(cached));
         }
-        Some(text)
+        let used_blob = if requires_snapshot { blob_path } else { None };
+        Some((text, used_blob))
     }
 }
 
@@ -683,6 +706,7 @@ fn collect_tool_contexts(request: &Value, protocol: Protocol) -> BTreeMap<String
                         }
                     }
                 }
+                Protocol::Gemini => {}
             }
         }
     }
@@ -757,6 +781,59 @@ fn collect_tool_contexts(request: &Value, protocol: Protocol) -> BTreeMap<String
                     map.insert(id.to_owned(), ToolCallContext { tool_name, command });
                 }
                 _ => {}
+            }
+        }
+    }
+    if protocol == Protocol::Gemini
+        && let Some(contents) = request.get("contents").and_then(Value::as_array)
+    {
+        let mut by_id: BTreeMap<String, ToolCallContext> = BTreeMap::new();
+        let mut by_name: BTreeMap<String, VecDeque<ToolCallContext>> = BTreeMap::new();
+        let mut last_by_name: BTreeMap<String, ToolCallContext> = BTreeMap::new();
+
+        for (content_idx, content) in contents.iter().enumerate() {
+            let Some(parts) = content.get("parts").and_then(Value::as_array) else {
+                continue;
+            };
+            for (part_idx, part) in parts.iter().enumerate() {
+                if let Some(call) = part.get("functionCall") {
+                    let tool_name = call.get("name").and_then(Value::as_str).map(str::to_owned);
+                    let command = extract_command(call.get("args"));
+                    let context = ToolCallContext {
+                        tool_name: tool_name.clone(),
+                        command,
+                    };
+                    if let Some(id) = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        by_id.insert(id.to_owned(), context.clone());
+                    }
+                    if let Some(name) = tool_name {
+                        by_name
+                            .entry(name.clone())
+                            .or_default()
+                            .push_back(context.clone());
+                        last_by_name.insert(name, context);
+                    }
+                }
+                if let Some(resp) = part.get("functionResponse") {
+                    let fn_name = resp.get("name").and_then(Value::as_str).unwrap_or("");
+                    let call_id = gemini_response_call_id(resp, content_idx, part_idx);
+                    let context = resp
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .and_then(|id| by_id.get(id).cloned())
+                        .or_else(|| by_name.get_mut(fn_name).and_then(VecDeque::pop_front))
+                        .or_else(|| last_by_name.get(fn_name).cloned())
+                        .unwrap_or_else(|| ToolCallContext {
+                            tool_name: (!fn_name.is_empty()).then(|| fn_name.to_owned()),
+                            command: None,
+                        });
+                    map.insert(call_id, context);
+                }
             }
         }
     }
@@ -863,6 +940,7 @@ fn visit_tool_text(
                     "text",
                     &mut visit,
                 ),
+                Protocol::Gemini => {}
             }
         }
     }
@@ -888,6 +966,79 @@ fn visit_tool_text(
                 "input_text",
                 &mut visit,
             );
+        }
+    }
+    if protocol == Protocol::Gemini
+        && let Some(contents) = request.get_mut("contents").and_then(Value::as_array_mut)
+    {
+        for (content_idx, content) in contents.iter_mut().enumerate() {
+            let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for (part_idx, part) in parts.iter_mut().enumerate() {
+                let Some(resp) = part.get_mut("functionResponse") else {
+                    continue;
+                };
+                let call_id = gemini_response_call_id(resp, content_idx, part_idx);
+                if let Some(response) = resp.get_mut("response") {
+                    visit_gemini_response_payload(&call_id, response, &mut visit);
+                }
+                if let Some(resp_parts) = resp.get_mut("parts").and_then(Value::as_array_mut) {
+                    for resp_part in resp_parts {
+                        if let Some(text) = resp_part.get_mut("text").filter(|v| v.is_string()) {
+                            visit(&call_id, text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn gemini_response_call_id(resp: &Value, content_idx: usize, part_idx: usize) -> String {
+    if let Some(id) = resp
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        return id.to_owned();
+    }
+    let name = resp
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("function");
+    format!("gemini:{content_idx}:{part_idx}:{name}")
+}
+
+fn visit_gemini_response_payload(
+    id: &str,
+    response: &mut Value,
+    visit: &mut impl FnMut(&str, &mut Value),
+) {
+    if response.is_string() {
+        visit(id, response);
+        return;
+    }
+    let Some(object) = response.as_object_mut() else {
+        return;
+    };
+    for key in ["output", "result", "content", "stdout", "stderr", "text"] {
+        let Some(value) = object.get_mut(key) else {
+            continue;
+        };
+        if value.is_string() {
+            visit(id, value);
+        } else if key == "content"
+            && let Some(blocks) = value.as_array_mut()
+        {
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = block.get_mut("text").filter(|v| v.is_string())
+                {
+                    visit(id, text);
+                }
+            }
         }
     }
 }

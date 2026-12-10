@@ -40,18 +40,18 @@ Coding Agent (Claude Code / Codex CLI / Cline / Aider / ...)
 
 ## 适用范围与支持协议
 
-Slim 适用于底层走标准 Anthropic / OpenAI HTTP 协议，且允许自定义 `ANTHROPIC_BASE_URL` 或 `OPENAI_BASE_URL` 的 Coding Agent。
+Slim 适用于底层走标准 Anthropic / OpenAI / Gemini HTTP 协议，且允许自定义 `ANTHROPIC_BASE_URL`、`OPENAI_BASE_URL` 或 `GOOGLE_GEMINI_BASE_URL` 的 Coding Agent。
 
 | 接入方式 | 说明 |
 | :--- | :--- |
-| **官方 API Key**<br>✅ 完整支持 | 适用于 Anthropic / OpenAI 官方接口（Claude Code、Codex CLI API Key 模式、Cline、Cursor BYOK 等）。完整支持上下文压缩、多上游故障切换、缓存统计与内置公开费率估算。 |
-| **兼容协议 / 套餐 / 中转 / 本地模型**<br>✅ 支持 | 适用于兼容 Anthropic / OpenAI 协议的 Coding Plan、包月套餐、中转服务与本地模型。支持压缩、故障切换与延迟统计；缓存统计取决于上游返回的 usage 字段，按量付费上游可在配置中自定义 `pricing` 单价（未配置时费用显示为 `—`）。 |
+| **官方 API Key**<br>✅ 完整支持 | 适用于 Anthropic / OpenAI / Google Gemini 官方接口（Claude Code、Codex CLI API Key 模式、Gemini CLI、OpenCode、Cline、Cursor BYOK 等）。完整支持上下文压缩、多上游故障切换、缓存统计与内置公开费率估算。 |
+| **兼容协议 / 套餐 / 中转 / 本地模型**<br>✅ 支持 | 适用于兼容 Anthropic / OpenAI / Gemini 协议的 Coding Plan、包月套餐、中转服务与本地模型。支持压缩、故障切换与延迟统计；缓存统计取决于上游返回的 usage 字段，按量付费上游可在配置中自定义 `pricing` 单价（未配置时费用显示为 `—`）。 |
 | **Claude Pro / Max 订阅（OAuth）**<br>⚠️ 受限支持 | 适用于 Claude Code 官方订阅。对官方上游开启 `forward_client_auth: true`（未设置 `ANTHROPIC_API_KEY` 时 `slim init` 默认开启）可透传客户端鉴权头，实现压缩省配额与统计；看板金额按官方 API 单价等价估算。如同时配置第三方备用上游，须为备用上游单独配置 `api_key`，避免透传官方 OAuth 令牌。 |
-| **封闭后端订阅**<br>❌ 不支持 | 如 Cursor Pro 默认模式、GitHub Copilot、Windsurf、Codex CLI ChatGPT 订阅默认后端等。默认走私有协议或封闭后端，不经过 `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`，仅在客户端开启 BYOK（自定义 Base URL 与 API Key）后可接入。 |
+| **封闭后端订阅**<br>❌ 不支持 | 如 Cursor Pro 默认模式、GitHub Copilot、Windsurf、Codex CLI ChatGPT 订阅默认后端等。默认走私有协议或封闭后端，不经过 `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` / `GOOGLE_GEMINI_BASE_URL`，仅在客户端开启 BYOK（自定义 Base URL 与 API Key）后可接入。 |
 
 ### 接管端点与请求限制
 
-Slim 显式接管以下 5 个标准端点，接受最大 **64 MiB** 的 JSON 请求体，未命中路径返回 `404`（不提供通配透传）：
+Slim 显式接管以下标准端点，接受最大 **64 MiB** 的 JSON 请求体，未命中路径返回 `404`（不提供通配透传）：
 
 | 端点 | 协议 | 说明 |
 | :--- | :--- | :--- |
@@ -59,7 +59,9 @@ Slim 显式接管以下 5 个标准端点，接受最大 **64 MiB** 的 JSON 请
 | `POST /v1/messages/count_tokens` | Anthropic | Token 预估（应用相同压缩规则，不计入推理统计） |
 | `POST /v1/chat/completions` | OpenAI | 对话补全（支持 SSE 流式与非流式，压缩 `role: "tool"`） |
 | `POST /v1/responses` | OpenAI | Responses API（压缩 `function_call_output`、`custom_tool_call_output`、`local_shell_call_output`、`shell_call_output`） |
-| `GET /v1/models` | Anthropic / OpenAI | 模型列表查询（不计入推理统计） |
+| `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent` | Gemini | Gemini 原生推理（兼容 `/v1/models/{model}:...`，支持 SSE 与 JSON 数组流式，压缩 `functionResponse`，自动关联 `functionCall` 上下文） |
+| `POST /v1beta/models/{model}:countTokens` | Gemini | Gemini Token 预估（兼容 `/v1/models/{model}:countTokens`，应用相同压缩规则，不计入推理统计） |
+| `GET /v1/models` · `GET /v1beta/models` | Anthropic / OpenAI / Gemini | 模型列表查询（不计入推理统计） |
 
 ---
 
@@ -93,15 +95,17 @@ cargo install --path . --locked
 slim init
 ```
 
-- **自动识别现有上游**：`slim init` 会只读检测通用环境变量（`ANTHROPIC_BASE_URL` / `ANTHROPIC_API_BASE` / `OPENAI_BASE_URL` / `OPENAI_API_BASE`）及常见 Agent 配置（如 Claude Code `~/.claude/settings.json`、Codex CLI `~/.codex/config.toml`、Aider `~/.aider.conf.yml`），**绝不修改任何原文件**；识别到 DeepSeek 等已知上游时还会自动附带参考单价，无需手改 YAML。
-- **终端一键接管**：向导最后可选择开启 Shell 集成（也可随时手动执行 `slim shell install`，卸载执行 `slim shell uninstall`）。开启后重开终端，**平时照常直接输入 `claude` 或 `codex`** 即可自动走 Slim，完全不改动客户端配置文件；临时想绕过代理时设置 `SLIM_DISABLE=1` 即可。
+- **自动识别现有上游**：`slim init` 会只读检测通用环境变量（`ANTHROPIC_BASE_URL` / `ANTHROPIC_API_BASE` / `OPENAI_BASE_URL` / `OPENAI_API_BASE` / `GOOGLE_GEMINI_BASE_URL` / `GEMINI_API_BASE`）及常见 Agent 配置（Claude Code `~/.claude/settings.json`、Codex CLI `~/.codex/config.toml`、Aider `~/.aider.conf.yml`、OpenCode `~/.config/opencode/opencode.json[c]`），**绝不修改任何原文件**；识别到 DeepSeek、Gemini 等已知上游时还会自动附带参考单价，无需手改 YAML。
+- **终端一键接管**：向导最后可选择开启 Shell 集成（也可随时手动执行 `slim shell install`，支持 `--agents claude,codex,opencode,gemini`，卸载执行 `slim shell uninstall`）。开启后重开终端，**平时照常直接输入 `claude` 或 `codex`** 即可自动走 Slim，完全不改动客户端配置文件；临时想绕过代理时设置 `SLIM_DISABLE=1` 即可。
 - **手动单次包裹**：若不开启 Shell 集成，也可以直接运行：
   ```sh
   slim wrap -- claude
   slim wrap -- codex
+  slim wrap -- opencode
+  slim wrap -- gemini
   ```
 - **退出自动战报**：通过 `wrap`（或 Shell 集成）退出 Agent 时，终端末尾会自动打印一行本次会话的请求数、压缩节省 Token、缓存命中率与预估花费，无需另开监控窗口。
-- `slim wrap` 会为所有 Agent 自动注入 `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_BASE`、`OPENAI_BASE_URL`、`OPENAI_API_BASE` 与本地回环 `NO_PROXY`，Windows 下自动解析 npm 安装的 `.cmd` / `.bat` 命令封装；针对配置文件优先级高于环境变量的客户端，自动通过官方 CLI 临时参数做当次会话覆盖（Claude Code 注入临时 `--settings` 并在退出后删除，Codex CLI 针对自定义 `model_provider` 注入 `-c model_providers.<name>.base_url=...`），全程零侵入。前台 `Ctrl+C` 由 Agent 自身接收处理。
+- `slim wrap` 会为所有 Agent 自动注入 `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_BASE`、`OPENAI_BASE_URL`、`OPENAI_API_BASE`、`GOOGLE_GEMINI_BASE_URL`、`GEMINI_API_BASE`、`GOOGLE_GENERATIVE_AI_BASE_URL` 与本地回环 `NO_PROXY`，Windows 下自动解析 npm 安装的 `.cmd` / `.bat` 命令封装；针对配置文件优先级高于环境变量的客户端，自动通过官方机制做当次会话临时覆盖（Claude Code 注入临时 `--settings` 并在退出后删除，Codex CLI 针对自定义 `model_provider` 注入 `-c model_providers.<name>.base_url=...`，OpenCode 通过 `OPENCODE_CONFIG_CONTENT` 覆盖自定义 provider `baseURL`），全程零侵入。前台 `Ctrl+C` 由 Agent 自身接收处理。
 
 ### 方式二：独立常驻运行
 
@@ -163,14 +167,14 @@ slim top --session <SESSION_ID>
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `slim init [--protocol anthropic\|openai\|both] [--preset <PLATFORM>] [--force]` | 生成初始配置（支持自动只读识别本机上游，或通过 `--preset` 一键生成 `anthropic` / `openai` / `deepseek` / `openrouter` / `glm` / `kimi` / `qwen` / `minimax` 预设，交互模式可选开启 Shell 集成） |
+| `slim init [--protocol anthropic\|openai\|gemini\|both\|all] [--preset <PLATFORM>] [--force]` | 生成初始配置（支持自动只读识别本机上游，或通过 `--preset` 一键生成 `anthropic` / `openai` / `gemini` / `deepseek` / `openrouter` / `glm` / `kimi` / `qwen` / `minimax` 预设，交互模式可选开启 Shell 集成） |
 | `slim start [-b\|--background]` | 前台或后台启动本地代理服务 |
 | `slim status` | 查看后台代理运行状态与今日简要统计 |
 | `slim stop` | 一键停止正在后台运行的代理 |
-| `slim stats [--days N\|--session ID] [--json]` | 快速打印今日、近 N 天或指定会话的费用、压缩与缓存统计 |
+| `slim stats [--days N\|--session ID] [--json]` | 快速打印今日、近 N 天或指定会话的费用、压缩、缓存与按模型费用统计 |
 | `slim wrap -- <COMMAND> [ARGS...]` | 启动临时代理并自动注入 API 地址运行指定 Agent，退出打印会话小结 |
-| `slim top [--session <ID>]` | 打开实时终端监控看板 |
-| `slim compress [FILE] [--dry-run] [--tool NAME] [--command CMD] [--protocol anthropic\|openai] [--json]` | 本地调试工具输出或完整请求的压缩效果与逐规则命中明细（不写缓存与快照） |
+| `slim top [--session <ID>]` | 打开实时终端监控看板（支持请求明细查看、按模型费用聚合与交互式会话筛选） |
+| `slim compress [FILE] [--dry-run] [--tool NAME] [--command CMD] [--protocol anthropic\|openai\|gemini] [--json]` | 本地调试工具输出或完整请求的压缩效果与逐规则命中明细（不写缓存与快照） |
 | `slim shell <install\|uninstall\|print>` | 安装、卸载或预览 PowerShell / Bash / Zsh 快捷包装函数 |
 
 ---
@@ -179,7 +183,7 @@ slim top --session <SESSION_ID>
 
 Slim 只处理工具返回中的文本内容，不改动系统提示词、用户输入、模型回复及图片等非文本块。
 
-- **上下文感知与防误压**：自动关联请求中的 `tool_use` / `tool_calls` / `function_call` / `shell_call` 上下文（工具名与执行命令）传入压缩引擎；对 `Read` / `read_file` / `view_file` 等文件读取工具自动跳过日志/搜索/JSON 字段折叠规则，避免误改源码或配置文件内容。
+- **上下文感知与防误压**：自动关联请求中的 `tool_use` / `tool_calls` / `function_call` / `shell_call` / Gemini `functionCall` 上下文（工具名与执行命令）传入压缩引擎；对 `Read` / `read_file` / `view_file` 等文件读取工具自动跳过日志/搜索/JSON 字段折叠规则，避免误改源码或配置文件内容。
 - **分层触发阈值**：结构化规则默认在文本超过 `structured_min_chars`（默认 `800` 个 Unicode 字符）时触发；兜底截断 `head_tail_truncate` 仍保持较高阈值 `min_chars`（默认 `2,000` 个 Unicode 字符）。
 - **确定性与缓存**：压缩结果由「规则列表签名 + 阈值配置 + 原文 SHA-256 + 工具调用 ID 与上下文」共同决定，内存 LRU（128 项）配合磁盘 `compression-cache/` 复用，确保多轮对话回放历史工具输出时文本字节完全一致，避免破坏上游 Prompt Cache。
 - **按需可回溯**：当所有结构化规则执行后文本仍超长并触发 `head_tail_truncate` 时，完整原文会落盘至 `blobs/`，并在省略标记中附上绝对文件路径，方便 Agent 在需要细节时直接读取原文件。若快照目录达到容量上限导致无法落盘，Slim 会自动跳过截断以防止丢失信息。
@@ -288,7 +292,7 @@ routes:
   - `fallback_tier`：超限后自动跳过低 Tier 主渠道，仅路由至 `tier >= budget.fallback_min_tier`（默认 `2`）的性价比备用渠道；
   - `block`：超限后直接返回 `429`，立即阻断后续请求消耗。
 - **模型名映射与路径拼接**：`model_map` 可在转发前重写上游模型名；`base_url` 已包含版本路径段（如 `/v1beta/openai`、`/api/paas/v4`）时直接追加接口路径，也可通过 `append_v1: true/false` 显式控制是否补 `/v1`。
-- **凭据隔离**：每个上游支持通过 `api_key: '${ENV_VAR}'` 绑定独立密钥；设置 `forward_client_auth: true` 时透传客户端的 `Authorization` 与 `x-api-key` 请求头。
+- **凭据隔离**：每个上游支持通过 `api_key: '${ENV_VAR}'` 绑定独立密钥（Anthropic 使用 `x-api-key`，OpenAI 使用 `Authorization: Bearer`，Gemini 使用 `x-goog-api-key` 并自动剥离客户端 `?key=` 查询参数）；设置 `forward_client_auth: true` 时透传客户端鉴权头。
 - **首包前故障切换与熔断**：
   - `first_byte_timeout` 覆盖单次上游尝试的连接、响应头以及首个有效 SSE 事件。
   - `429` 按 `Retry-After` 冷却（上限 15 分钟），缺失有效头时依次退避 `15s` → `30s` → `60s`。
@@ -311,17 +315,25 @@ slim --config config.deepseek.yaml start
 
 ## 终端看板与统计
 
-运行 `slim top` 可实时查看三个区域（每秒刷新，支持代理退出后离线复盘）：
+运行 `slim top` 可实时查看与交互排查三个区域（每秒刷新，支持代理退出后离线复盘）：
 
-1. **汇总栏**：当日（或 `--session` 指定会话累计）花费、上游请求次数、缺价用量计数、压缩字节缩减比与预估节省 Token/金额、缓存读取命中率。
-2. **渠道状态表**：各上游实时健康状态（正常 / 冷却 / 熔断 / 探测；离线渠道显示 `—`）、尝试次数、错误率与 P95 响应延迟。
-3. **最近请求列表**：展示时间、渠道、模型、延迟、压缩收益以及状态标记（区分成功、上游失败与客户端取消；客户端取消计入请求总数，但不拉低渠道错误率与 P95 延迟）。
+1. **汇总栏**：当日（或选中会话累计）花费、上游请求次数、缺价用量计数、压缩字节缩减比与预估节省 Token/金额、缓存读取命中率。
+2. **渠道状态表 / 按模型费用聚合表（`M` / `Tab` 切换）**：
+   - **上游渠道视图**：各上游实时健康状态（正常 / 冷却 / 熔断 / 探测；离线渠道显示 `—`）、尝试次数、错误率与 P95 响应延迟；
+   - **按模型费用视图**：按模型聚合当前范围内的请求数、输入/输出 Token、缓存读取 Token、累计花费与预计节省金额。
+3. **最近请求列表与明细弹窗**：方向键选中任意请求，按 `Enter` 查看该请求的详细 Token、缓存读写与命中率、耗时、费用、压缩前后字节数及 `blobs/` 原文快照路径（支持在弹窗内继续用 `↑` / `↓` 切换相邻请求）。
 
 ### 看板快捷键与计费规则
 
-- **快捷键**：按 `L` 实时切换简体中文 / 英文，按 `Q` 或 `Ctrl+C` 退出。
+- **快捷键**：
+  - `↑` / `↓`（或 `k` / `j`）：在最近请求列表中上下选择（在明细弹窗内直接切换相邻请求）
+  - `Enter` / `D`：打开或关闭选中请求的完整明细弹窗（含 `blobs/` 快照路径）
+  - `M` / `Tab`：在「上游渠道状态」与「按模型聚合费用」视图间切换
+  - `S` / `/`：打开交互式会话筛选器（支持直接输入关键词筛选会话，`Enter` 应用，`Esc` 取消，`C` 清除筛选）
+  - `L`：实时切换简体中文 / 英文
+  - `Q` / `Ctrl+C`：退出看板
 - **会话追踪**：`slim wrap` 会自动绑定会话 ID；直连 `slim start` 的客户端可通过 `x-session-id` 请求头归类会话。
-- **费用估算**：优先使用上游配置中的 `providers[].pricing`（`input`、`cached_input`、`output`，单位：美元 / 百万文本 Token）；未显式配置时自动按内置公开费率表匹配 Anthropic、OpenAI、DeepSeek、OpenRouter（自动解析 `vendor/model`）、智谱 GLM、Moonshot Kimi、通义千问 Qwen 与 MiniMax 常见模型。缺少 usage 或未知中转且未配定价时显示 `—`。OpenAI Chat Completions 流式场景需客户端开启 `stream_options.include_usage`（跨协议桥接模式会自动补全）。
+- **费用估算**：优先使用上游配置中的 `providers[].pricing`（`input`、`cached_input`、`output`，单位：美元 / 百万文本 Token）；未显式配置时自动按内置公开费率表匹配 Anthropic、OpenAI、Google Gemini（含 >200k 长上下文阶梯价与思考 Token 计费）、DeepSeek、OpenRouter（自动解析 `vendor/model`）、智谱 GLM、Moonshot Kimi、通义千问 Qwen 与 MiniMax 常见模型。缺少 usage 或未知中转且未配定价时显示 `—`。OpenAI Chat Completions 流式场景需客户端开启 `stream_options.include_usage`（跨协议桥接模式会自动补全）。
 
 ---
 
@@ -388,6 +400,6 @@ python benches/compare_sessions.py \
 项目使用 [dist-workspace.toml](dist-workspace.toml) 与 GitHub Actions（`.github/workflows/check.yml`、`.github/workflows/release.yml`）管理持续集成与多平台发布，支持以下目标架构及安装渠道：
 
 - **目标平台**：`x86_64-pc-windows-msvc`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`x86_64-apple-darwin`、`aarch64-apple-darwin`
-- **分发方式**：压缩包、Shell 安装脚本、PowerShell 安装脚本与 Homebrew Formula
+- **分发方式**：压缩包、Shell 安装脚本、PowerShell 安装脚本与 Homebrew Tap（`LittleSunX/homebrew-tap`）
 
-推送版本标签（如 `v0.3.0`）即可自动触发 Release 构建与发布流程。
+推送版本标签（如 `v0.1.0`）即可自动触发 Release 构建与发布流程。

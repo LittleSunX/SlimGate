@@ -4,22 +4,27 @@ use serde_json::{Error, Value};
 
 use crate::config::Protocol;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Endpoint {
     AnthropicMessages,
     AnthropicCountTokens,
     OpenAiChatCompletions,
     OpenAiResponses,
     Models,
+    GeminiModels,
+    GeminiGenerateContent { v1beta: bool },
+    GeminiStreamGenerateContent { v1beta: bool },
+    GeminiCountTokens { v1beta: bool },
 }
 
 impl Endpoint {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::AnthropicMessages,
         Self::AnthropicCountTokens,
         Self::OpenAiChatCompletions,
         Self::OpenAiResponses,
         Self::Models,
+        Self::GeminiModels,
     ];
 
     pub(crate) fn path(self) -> &'static str {
@@ -29,6 +34,34 @@ impl Endpoint {
             Self::OpenAiChatCompletions => "/v1/chat/completions",
             Self::OpenAiResponses => "/v1/responses",
             Self::Models => "/v1/models",
+            Self::GeminiModels => "/v1beta/models",
+            Self::GeminiGenerateContent { .. }
+            | Self::GeminiStreamGenerateContent { .. }
+            | Self::GeminiCountTokens { .. } => "/v1beta/models",
+        }
+    }
+
+    pub(crate) fn parse_gemini_action(model_action: &str, v1beta: bool) -> Option<(String, Self)> {
+        let (model, action) = model_action.rsplit_once(':')?;
+        if model.is_empty() || model.contains('/') || model.contains('\\') || model.trim() != model
+        {
+            return None;
+        }
+        let endpoint = match action {
+            "generateContent" => Self::GeminiGenerateContent { v1beta },
+            "streamGenerateContent" => Self::GeminiStreamGenerateContent { v1beta },
+            "countTokens" => Self::GeminiCountTokens { v1beta },
+            _ => return None,
+        };
+        Some((model.to_owned(), endpoint))
+    }
+
+    pub(crate) fn gemini_action(self) -> Option<(bool, &'static str)> {
+        match self {
+            Self::GeminiGenerateContent { v1beta } => Some((v1beta, "generateContent")),
+            Self::GeminiStreamGenerateContent { v1beta } => Some((v1beta, "streamGenerateContent")),
+            Self::GeminiCountTokens { v1beta } => Some((v1beta, "countTokens")),
+            _ => None,
         }
     }
 
@@ -36,16 +69,26 @@ impl Endpoint {
         match self {
             Self::AnthropicMessages | Self::AnthropicCountTokens => Some(Protocol::Anthropic),
             Self::OpenAiChatCompletions | Self::OpenAiResponses => Some(Protocol::OpenAi),
+            Self::GeminiModels
+            | Self::GeminiGenerateContent { .. }
+            | Self::GeminiStreamGenerateContent { .. }
+            | Self::GeminiCountTokens { .. } => Some(Protocol::Gemini),
             Self::Models => None,
         }
     }
 
     pub(crate) fn is_model_listing(self) -> bool {
-        matches!(self, Self::Models)
+        matches!(self, Self::Models | Self::GeminiModels)
     }
 
     pub(crate) fn records_usage(self) -> bool {
-        !matches!(self, Self::Models | Self::AnthropicCountTokens)
+        !matches!(
+            self,
+            Self::Models
+                | Self::GeminiModels
+                | Self::AnthropicCountTokens
+                | Self::GeminiCountTokens { .. }
+        )
     }
 }
 
@@ -187,7 +230,44 @@ impl SseProbe {
 
 #[cfg(test)]
 mod tests {
-    use super::{FirstEvent, SseProbe};
+    use super::{Endpoint, FirstEvent, SseProbe};
+
+    #[test]
+    fn parses_gemini_model_actions_and_rejects_unknown_or_invalid_segments() {
+        assert_eq!(
+            Endpoint::parse_gemini_action("gemini-2.5-pro:generateContent", true),
+            Some((
+                "gemini-2.5-pro".into(),
+                Endpoint::GeminiGenerateContent { v1beta: true }
+            ))
+        );
+        assert_eq!(
+            Endpoint::parse_gemini_action("gemini-2.5-flash:streamGenerateContent", false),
+            Some((
+                "gemini-2.5-flash".into(),
+                Endpoint::GeminiStreamGenerateContent { v1beta: false }
+            ))
+        );
+        assert_eq!(
+            Endpoint::parse_gemini_action("gemini-2.5-pro:countTokens", true),
+            Some((
+                "gemini-2.5-pro".into(),
+                Endpoint::GeminiCountTokens { v1beta: true }
+            ))
+        );
+        assert_eq!(
+            Endpoint::parse_gemini_action("gemini-2.5-pro:embedContent", true),
+            None
+        );
+        assert_eq!(
+            Endpoint::parse_gemini_action(":generateContent", true),
+            None
+        );
+        assert_eq!(
+            Endpoint::parse_gemini_action("../bad:generateContent", true),
+            None
+        );
+    }
 
     #[test]
     fn detects_only_complete_data_events_across_chunks() {

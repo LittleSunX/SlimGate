@@ -376,7 +376,7 @@ providers:
     let mut query = database.prepare(
         "SELECT provider, session_id, status, failed, provider_health,
                 bytes_before, bytes_after, estimated_tokens_saved, input_tokens, output_tokens,
-                cache_read_input_tokens, cost_usd
+                cache_read_input_tokens, cost_usd, blob_paths
          FROM requests ORDER BY id",
     )?;
     let mut rows = query.query([])?;
@@ -403,9 +403,14 @@ providers:
             assert_eq!(success.get::<_, i64>(5)?, original.len() as i64);
             assert_eq!(success.get::<_, i64>(6)?, compressed_bytes);
             assert!(success.get::<_, i64>(7)? > 0);
+            let recorded_blobs = success.get::<_, Option<String>>(12)?.unwrap();
+            let paths: Vec<String> = serde_json::from_str(&recorded_blobs)?;
+            assert_eq!(paths.len(), 1);
+            assert!(std::path::Path::new(&paths[0]).is_file());
         } else {
             assert_eq!(success.get::<_, Option<i64>>(5)?, None);
             assert_eq!(success.get::<_, Option<i64>>(7)?, None);
+            assert_eq!(success.get::<_, Option<String>>(12)?, None);
         }
         assert_eq!(success.get::<_, i64>(8)?, 2000);
         assert_eq!(success.get::<_, i64>(9)?, 45);

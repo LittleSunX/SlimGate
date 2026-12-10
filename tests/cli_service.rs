@@ -388,6 +388,90 @@ async fn wrap_injects_codex_config_override_without_modifying_config_toml() -> a
 }
 
 #[tokio::test]
+async fn wrap_injects_opencode_config_content_without_modifying_opencode_json() -> anyhow::Result<()>
+{
+    let data = tempfile::tempdir()?;
+    fs::write(
+        data.path().join("config.yaml"),
+        configuration("127.0.0.1:1".parse()?, "unused"),
+    )?;
+    let opencode_config = data.path().join("opencode.jsonc");
+    let original_jsonc = r#"{
+  // Custom OpenCode provider
+  "provider": {
+    "deepseek": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "https://api.deepseek.com/v1", },
+    },
+  },
+}"#;
+    fs::write(&opencode_config, original_jsonc)?;
+
+    let bin = data.path().join("bin");
+    fs::create_dir_all(&bin)?;
+    let recorded_override = data.path().join("opencode-override.json");
+    let recorded_gemini_base = data.path().join("gemini-base.txt");
+
+    #[cfg(windows)]
+    fs::write(
+        bin.join("opencode.cmd"),
+        format!(
+            "@echo off\r\nsetlocal enabledelayedexpansion\r\necho !OPENCODE_CONFIG_CONTENT!> \"{}\"\r\necho !GOOGLE_GEMINI_BASE_URL!> \"{}\"\r\nexit /b 0\r\n",
+            recorded_override.display(),
+            recorded_gemini_base.display()
+        ),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = bin.join("opencode");
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$OPENCODE_CONFIG_CONTENT\" > '{}'\nprintf '%s' \"$GOOGLE_GEMINI_BASE_URL\" > '{}'\n",
+                recorded_override.display(),
+                recorded_gemini_base.display()
+            ),
+        )?;
+        let mut permissions = fs::metadata(&shim)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&shim, permissions)?;
+    }
+
+    let mut paths = vec![bin];
+    if let Some(existing) = env::var_os("PATH") {
+        paths.extend(env::split_paths(&existing));
+    }
+    let joined_path = env::join_paths(paths)?;
+
+    let output = timeout(
+        STARTUP_TIMEOUT,
+        cli(data.path())
+            .env("PATH", joined_path)
+            .env("OPENCODE_CONFIG", &opencode_config)
+            .env_remove("OPENCODE_CONFIG_CONTENT")
+            .args(["wrap", "--", "opencode", "."])
+            .output(),
+    )
+    .await??;
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let override_raw = fs::read_to_string(&recorded_override)?;
+    let gemini_base = fs::read_to_string(&recorded_gemini_base)?.trim().to_owned();
+    let parsed: Value = serde_json::from_str(override_raw.trim())?;
+    assert_eq!(
+        parsed["provider"]["deepseek"]["options"]["baseURL"],
+        format!("{gemini_base}/v1")
+    );
+    assert_eq!(fs::read_to_string(&opencode_config)?, original_jsonc);
+    Ok(())
+}
+
+#[tokio::test]
 async fn background_status_stop_and_stats_lifecycle() -> anyhow::Result<()> {
     let upstream = TcpListener::bind("127.0.0.1:0").await?;
     let upstream_address = upstream.local_addr()?;

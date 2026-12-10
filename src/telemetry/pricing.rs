@@ -9,6 +9,7 @@ use super::{RequestMetrics, Usage, estimated_tokens_saved};
 pub enum BuiltinPlatform {
     Anthropic,
     OpenAi,
+    Gemini,
     DeepSeek,
     OpenRouter,
     Glm,
@@ -33,6 +34,7 @@ pub struct PlatformPreset {
     pub api_key_env: &'static str,
     pub anthropic_base_url: Option<&'static str>,
     pub openai_base_url: Option<&'static str>,
+    pub gemini_base_url: Option<&'static str>,
     pub starter_prices: &'static [StarterPrice],
 }
 
@@ -44,6 +46,7 @@ pub const PLATFORM_PRESETS: &[PlatformPreset] = &[
         api_key_env: "ANTHROPIC_API_KEY",
         anthropic_base_url: Some("https://api.anthropic.com"),
         openai_base_url: None,
+        gemini_base_url: None,
         starter_prices: &[],
     },
     PlatformPreset {
@@ -53,7 +56,31 @@ pub const PLATFORM_PRESETS: &[PlatformPreset] = &[
         api_key_env: "OPENAI_API_KEY",
         anthropic_base_url: None,
         openai_base_url: Some("https://api.openai.com"),
+        gemini_base_url: None,
         starter_prices: &[],
+    },
+    PlatformPreset {
+        platform: BuiltinPlatform::Gemini,
+        id: "gemini",
+        display_name: "Google Gemini",
+        api_key_env: "GEMINI_API_KEY",
+        anthropic_base_url: None,
+        openai_base_url: Some("https://generativelanguage.googleapis.com/v1beta/openai"),
+        gemini_base_url: Some("https://generativelanguage.googleapis.com"),
+        starter_prices: &[
+            StarterPrice {
+                model: "gemini-2.5-pro",
+                input: 1.25,
+                cached_input: 0.3125,
+                output: 10.0,
+            },
+            StarterPrice {
+                model: "gemini-2.5-flash",
+                input: 0.30,
+                cached_input: 0.075,
+                output: 2.50,
+            },
+        ],
     },
     PlatformPreset {
         platform: BuiltinPlatform::DeepSeek,
@@ -62,6 +89,7 @@ pub const PLATFORM_PRESETS: &[PlatformPreset] = &[
         api_key_env: "DEEPSEEK_API_KEY",
         anthropic_base_url: Some("https://api.deepseek.com/anthropic"),
         openai_base_url: Some("https://api.deepseek.com"),
+        gemini_base_url: None,
         starter_prices: &[
             StarterPrice {
                 model: "deepseek-flash",
@@ -84,6 +112,7 @@ pub const PLATFORM_PRESETS: &[PlatformPreset] = &[
         api_key_env: "OPENROUTER_API_KEY",
         anthropic_base_url: Some("https://openrouter.ai/api"),
         openai_base_url: Some("https://openrouter.ai/api/v1"),
+        gemini_base_url: None,
         starter_prices: &[],
     },
     PlatformPreset {
@@ -93,6 +122,7 @@ pub const PLATFORM_PRESETS: &[PlatformPreset] = &[
         api_key_env: "ZHIPU_API_KEY",
         anthropic_base_url: Some("https://open.bigmodel.cn/api/anthropic"),
         openai_base_url: Some("https://open.bigmodel.cn/api/paas/v4"),
+        gemini_base_url: None,
         starter_prices: &[
             StarterPrice {
                 model: "glm-4.7",
@@ -115,6 +145,7 @@ pub const PLATFORM_PRESETS: &[PlatformPreset] = &[
         api_key_env: "MOONSHOT_API_KEY",
         anthropic_base_url: Some("https://api.moonshot.cn/anthropic"),
         openai_base_url: Some("https://api.moonshot.cn/v1"),
+        gemini_base_url: None,
         starter_prices: &[
             StarterPrice {
                 model: "kimi-k2",
@@ -137,6 +168,7 @@ pub const PLATFORM_PRESETS: &[PlatformPreset] = &[
         api_key_env: "DASHSCOPE_API_KEY",
         anthropic_base_url: Some("https://dashscope.aliyuncs.com/apps/anthropic"),
         openai_base_url: Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        gemini_base_url: None,
         starter_prices: &[
             StarterPrice {
                 model: "qwen3-coder-plus",
@@ -159,6 +191,7 @@ pub const PLATFORM_PRESETS: &[PlatformPreset] = &[
         api_key_env: "MINIMAX_API_KEY",
         anthropic_base_url: Some("https://api.minimaxi.com/anthropic"),
         openai_base_url: Some("https://api.minimaxi.com/v1"),
+        gemini_base_url: None,
         starter_prices: &[StarterPrice {
             model: "MiniMax-M2.5",
             input: 0.30,
@@ -190,6 +223,7 @@ pub fn detect_platform(url: &Url) -> Option<BuiltinPlatform> {
     match host.as_str() {
         "api.anthropic.com" => Some(BuiltinPlatform::Anthropic),
         "api.openai.com" => Some(BuiltinPlatform::OpenAi),
+        "generativelanguage.googleapis.com" => Some(BuiltinPlatform::Gemini),
         "api.deepseek.com" => Some(BuiltinPlatform::DeepSeek),
         "openrouter.ai" => Some(BuiltinPlatform::OpenRouter),
         "open.bigmodel.cn" | "api.z.ai" => Some(BuiltinPlatform::Glm),
@@ -240,6 +274,7 @@ pub(super) fn amounts(metrics: &RequestMetrics) -> (Option<f64>, Option<f64>) {
         metrics.official_provider.then_some(match metrics.protocol {
             Protocol::Anthropic => BuiltinPlatform::Anthropic,
             Protocol::OpenAi => BuiltinPlatform::OpenAi,
+            Protocol::Gemini => BuiltinPlatform::Gemini,
         })
     });
     let rate = if let Some(price) = custom {
@@ -292,7 +327,7 @@ fn prompt_tokens(protocol: Protocol, usage: &Usage) -> Option<u64> {
                 .checked_add(five_minutes)?
                 .checked_add(one_hour)
         }
-        Protocol::OpenAi => Some(input),
+        Protocol::OpenAi | Protocol::Gemini => Some(input),
     }
 }
 
@@ -339,6 +374,10 @@ fn input_cost(protocol: Protocol, usage: &Usage, rate: &Rates) -> Option<f64> {
                 (thirty_minutes as f64 * 1.25 + twelve_hours as f64 * 2.5) * rate.input;
             (uncached, write_cost)
         }
+        Protocol::Gemini => {
+            let uncached = input.checked_sub(cached)?;
+            (uncached, 0.0)
+        }
     };
     Some(uncached as f64 * rate.input + cached as f64 * rate.cached + write_cost)
 }
@@ -353,6 +392,7 @@ fn platform_rates(
         BuiltinPlatform::Anthropic | BuiltinPlatform::OpenAi => {
             rates(protocol, model, prompt_tokens)
         }
+        BuiltinPlatform::Gemini => gemini_rates(model, prompt_tokens),
         BuiltinPlatform::DeepSeek => deepseek_rates(model),
         BuiltinPlatform::Glm => glm_rates(model),
         BuiltinPlatform::Kimi => kimi_rates(model),
@@ -370,6 +410,7 @@ fn openrouter_rates(model: &str, prompt_tokens: Option<u64>) -> Option<Rates> {
             "anthropic" => rates(Protocol::Anthropic, slug, prompt_tokens)
                 .or_else(|| rates(Protocol::Anthropic, &hyphenated, prompt_tokens)),
             "openai" => rates(Protocol::OpenAi, slug, prompt_tokens),
+            "google" => gemini_rates(slug, prompt_tokens),
             "deepseek" => deepseek_rates(slug),
             "z-ai" | "zhipu" => glm_rates(slug),
             "moonshotai" | "moonshot" => kimi_rates(slug),
@@ -380,11 +421,48 @@ fn openrouter_rates(model: &str, prompt_tokens: Option<u64>) -> Option<Rates> {
     }
     rates(Protocol::Anthropic, normalized, prompt_tokens)
         .or_else(|| rates(Protocol::OpenAi, normalized, prompt_tokens))
+        .or_else(|| gemini_rates(normalized, prompt_tokens))
         .or_else(|| deepseek_rates(normalized))
         .or_else(|| glm_rates(normalized))
         .or_else(|| kimi_rates(normalized))
         .or_else(|| qwen_rates(normalized))
         .or_else(|| minimax_rates(normalized))
+}
+
+fn gemini_rates(model: &str, prompt_tokens: Option<u64>) -> Option<Rates> {
+    let lower = model.trim().to_ascii_lowercase();
+    let base = lower.strip_prefix("models/").unwrap_or(&lower);
+    let long_context = prompt_tokens.is_some_and(|tokens| tokens > 200_000);
+    if base.starts_with("gemini-3-pro") || base.starts_with("gemini-3.0-pro") {
+        return Some(if long_context {
+            simple_rates(4.00, 0.40, 18.0)
+        } else {
+            simple_rates(2.00, 0.20, 12.0)
+        });
+    }
+    if base.starts_with("gemini-3-flash") || base.starts_with("gemini-3.0-flash") {
+        return Some(simple_rates(0.50, 0.05, 3.00));
+    }
+    if base.starts_with("gemini-2.5-pro") {
+        return Some(if long_context {
+            simple_rates(2.50, 0.625, 15.0)
+        } else {
+            simple_rates(1.25, 0.3125, 10.0)
+        });
+    }
+    if base.starts_with("gemini-2.5-flash-lite") {
+        return Some(simple_rates(0.10, 0.025, 0.40));
+    }
+    if base.starts_with("gemini-2.5-flash") {
+        return Some(simple_rates(0.30, 0.075, 2.50));
+    }
+    if base.starts_with("gemini-2.0-flash-lite") {
+        return Some(simple_rates(0.075, 0.01875, 0.30));
+    }
+    if base.starts_with("gemini-2.0-flash") {
+        return Some(simple_rates(0.10, 0.025, 0.40));
+    }
+    None
 }
 
 fn simple_rates(input: f64, cached: f64, output: f64) -> Rates {
@@ -622,6 +700,7 @@ mod tests {
             provider_health: None,
             official_provider: true,
             builtin_platform: None,
+            blob_paths: Vec::new(),
         };
         let (_, savings) = amounts(&metrics);
         assert!((savings.unwrap() - 0.000035).abs() < 1e-12);
@@ -634,34 +713,76 @@ mod tests {
     #[test]
     fn prices_expanded_builtin_platforms_and_openrouter_slugs() {
         let cases = [
-            ("https://api.deepseek.com", "deepseek-flash", 0.30, 1.20),
+            (
+                "https://generativelanguage.googleapis.com",
+                Protocol::Gemini,
+                "gemini-2.5-pro",
+                2.50,
+                15.0,
+            ),
+            (
+                "https://generativelanguage.googleapis.com",
+                Protocol::Gemini,
+                "gemini-2.5-flash",
+                0.30,
+                2.50,
+            ),
+            (
+                "https://api.deepseek.com",
+                Protocol::OpenAi,
+                "deepseek-flash",
+                0.30,
+                1.20,
+            ),
             (
                 "https://openrouter.ai/api/v1",
+                Protocol::OpenAi,
                 "anthropic/claude-sonnet-4.6",
                 3.0,
                 15.0,
             ),
             (
+                "https://openrouter.ai/api/v1",
+                Protocol::OpenAi,
+                "google/gemini-2.5-flash",
+                0.30,
+                2.50,
+            ),
+            (
                 "https://open.bigmodel.cn/api/paas/v4",
+                Protocol::OpenAi,
                 "glm-4.7",
                 0.60,
                 2.20,
             ),
-            ("https://api.moonshot.cn/v1", "kimi-k2", 0.60, 2.50),
+            (
+                "https://api.moonshot.cn/v1",
+                Protocol::OpenAi,
+                "kimi-k2",
+                0.60,
+                2.50,
+            ),
             (
                 "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                Protocol::OpenAi,
                 "qwen3-coder-plus",
                 1.00,
                 5.00,
             ),
-            ("https://api.minimaxi.com/v1", "MiniMax-M2.5", 0.30, 1.20),
+            (
+                "https://api.minimaxi.com/v1",
+                Protocol::OpenAi,
+                "MiniMax-M2.5",
+                0.30,
+                1.20,
+            ),
         ];
-        for (url_str, model, input_rate, output_rate) in cases {
+        for (url_str, protocol, model, input_rate, output_rate) in cases {
             let url = Url::parse(url_str).unwrap();
             let platform = detect_platform(&url).expect(url_str);
             let metrics = RequestMetrics {
                 provider: "p".into(),
-                protocol: Protocol::OpenAi,
+                protocol,
                 model: model.into(),
                 session_id: None,
                 status: Some(200),
@@ -677,6 +798,7 @@ mod tests {
                 provider_health: None,
                 official_provider: false,
                 builtin_platform: Some(platform),
+                blob_paths: Vec::new(),
             };
             let (cost, _) = amounts(&metrics);
             assert!(

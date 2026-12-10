@@ -166,6 +166,8 @@ pub enum Protocol {
     Anthropic,
     #[serde(rename = "openai")]
     OpenAi,
+    #[serde(rename = "gemini")]
+    Gemini,
 }
 
 /// USD per million text tokens for this provider and model.
@@ -730,6 +732,12 @@ mod tests {
         };
         assert!(!route.matches("abc"));
         assert!(route.matches("abcabc"));
+        let config = Config::from_yaml(
+            "providers:\n  - { name: g, protocol: gemini, base_url: 'https://generativelanguage.googleapis.com' }\nroutes:\n  - { match_model: 'gemini-*', providers: [g] }\n",
+        )
+        .unwrap();
+        assert_eq!(config.providers[0].protocol, Protocol::Gemini);
+        assert!(config.routes[0].matches("gemini-2.5-pro"));
     }
 
     #[test]

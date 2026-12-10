@@ -344,8 +344,12 @@ impl Router {
     }
 
     pub(crate) fn default_listing_protocol(&self) -> Protocol {
-        if !self.supports_listing(Protocol::OpenAi) && self.supports_listing(Protocol::Anthropic) {
+        if self.supports_listing(Protocol::OpenAi) {
+            Protocol::OpenAi
+        } else if self.supports_listing(Protocol::Anthropic) {
             Protocol::Anthropic
+        } else if self.supports_listing(Protocol::Gemini) {
+            Protocol::Gemini
         } else {
             Protocol::OpenAi
         }

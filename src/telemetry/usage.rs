@@ -228,14 +228,38 @@ struct Frame<'a> {
     error: Option<serde::de::IgnoredAny>,
     #[serde(borrow)]
     model: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "modelVersion")]
+    model_version: Option<Cow<'a, str>>,
     #[serde(borrow)]
     service_tier: Option<Cow<'a, str>>,
     #[serde(borrow)]
     usage: Option<WireUsage<'a>>,
+    #[serde(rename = "usageMetadata")]
+    usage_metadata: Option<GeminiUsage>,
+    #[serde(borrow)]
+    candidates: Option<Vec<GeminiCandidate<'a>>>,
     #[serde(borrow)]
     message: Option<Envelope<'a>>,
     #[serde(borrow)]
     response: Option<Envelope<'a>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiCandidate<'a> {
+    #[serde(borrow, rename = "finishReason")]
+    finish_reason: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiUsage {
+    #[serde(rename = "promptTokenCount")]
+    prompt_token_count: Option<u64>,
+    #[serde(rename = "candidatesTokenCount")]
+    candidates_token_count: Option<u64>,
+    #[serde(rename = "cachedContentTokenCount")]
+    cached_content_token_count: Option<u64>,
+    #[serde(rename = "thoughtsTokenCount")]
+    thoughts_token_count: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -297,7 +321,60 @@ struct OutputDetails {
 
 impl Usage {
     fn observe(&mut self, protocol: Protocol, payload: &[u8]) -> Option<RequestOutcome> {
+        if protocol == Protocol::Gemini && payload.trim_ascii_start().starts_with(b"[") {
+            let frames = serde_json::from_slice::<Vec<Frame<'_>>>(payload).ok()?;
+            let mut outcome = None;
+            for frame in frames {
+                if let Some(next) = self.observe_frame(protocol, frame)
+                    && outcome != Some(RequestOutcome::Failed)
+                {
+                    outcome = Some(next);
+                }
+            }
+            return outcome;
+        }
         let event = serde_json::from_slice::<Frame<'_>>(payload).ok()?;
+        self.observe_frame(protocol, event)
+    }
+
+    fn observe_frame(&mut self, protocol: Protocol, event: Frame<'_>) -> Option<RequestOutcome> {
+        if protocol == Protocol::Gemini {
+            let outcome = if event.error.is_some() {
+                Some(RequestOutcome::Failed)
+            } else if event.candidates.as_ref().is_some_and(|candidates| {
+                candidates.iter().any(|candidate| {
+                    candidate
+                        .finish_reason
+                        .as_deref()
+                        .is_some_and(|reason| !reason.is_empty())
+                })
+            }) {
+                Some(RequestOutcome::Completed)
+            } else {
+                None
+            };
+            if let Some(model) = event.model_version.or(event.model)
+                && self.model.as_deref() != Some(model.as_ref())
+            {
+                self.model = Some(model.into_owned());
+            }
+            if let Some(usage) = event.usage_metadata {
+                update(&mut self.input_tokens, usage.prompt_token_count);
+                update(
+                    &mut self.cache_read_input_tokens,
+                    usage.cached_content_token_count,
+                );
+                let output = match (usage.candidates_token_count, usage.thoughts_token_count) {
+                    (Some(candidates), Some(thoughts)) => candidates.checked_add(thoughts),
+                    (Some(candidates), None) => Some(candidates),
+                    (None, Some(thoughts)) => Some(thoughts),
+                    (None, None) => None,
+                };
+                update(&mut self.output_tokens, output);
+            }
+            return outcome;
+        }
+
         let outcome = if event.error.is_some() {
             Some(RequestOutcome::Failed)
         } else {
@@ -373,6 +450,7 @@ impl Usage {
                     .unwrap_or_default()
                     > 0;
             }
+            Protocol::Gemini => unreachable!(),
         }
         outcome
     }
@@ -461,6 +539,33 @@ mod tests {
         };
         assert_eq!(chat.finish(), Some(expected.clone()));
         assert_eq!(responses.finish(), Some(expected));
+    }
+
+    #[test]
+    fn reads_gemini_sse_and_json_array_usage_including_thoughts() {
+        let mut sse = UsageObserver::new(Protocol::Gemini, true);
+        sse.push(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}],\"modelVersion\":\"gemini-2.5-pro\"}\r\n\r\n");
+        assert_eq!(sse.outcome(false), RequestOutcome::Cancelled);
+        sse.push(b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1200,\"cachedContentTokenCount\":800,\"candidatesTokenCount\":150,\"thoughtsTokenCount\":40},\"modelVersion\":\"gemini-2.5-pro\"}\r\n\r\n");
+        assert_eq!(sse.outcome(true), RequestOutcome::Completed);
+        let usage = sse.finish().unwrap();
+        assert_eq!(usage.input_tokens, Some(1200));
+        assert_eq!(usage.cache_read_input_tokens, Some(800));
+        assert_eq!(usage.output_tokens, Some(190));
+        assert_eq!(usage.model.as_deref(), Some("gemini-2.5-pro"));
+
+        let mut json_array = UsageObserver::new(Protocol::Gemini, false);
+        json_array.push(br#"[{"candidates":[{"content":{"parts":[{"text":"a"}]}}]},{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":20}}]"#);
+        assert_eq!(json_array.outcome(true), RequestOutcome::Completed);
+        let usage = json_array.finish().unwrap();
+        assert_eq!(usage.input_tokens, Some(500));
+        assert_eq!(usage.output_tokens, Some(20));
+
+        let mut truncated = UsageObserver::new(Protocol::Gemini, true);
+        truncated.push(
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n",
+        );
+        assert_eq!(truncated.outcome(true), RequestOutcome::Failed);
     }
 
     #[test]

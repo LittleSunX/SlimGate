@@ -28,7 +28,9 @@ mod agents;
 mod service;
 mod shell;
 
-use agents::{DiscoveredUpstreams, OFFICIAL_ANTHROPIC_URL, OFFICIAL_OPENAI_URL};
+use agents::{
+    DiscoveredUpstreams, OFFICIAL_ANTHROPIC_URL, OFFICIAL_GEMINI_URL, OFFICIAL_OPENAI_URL,
+};
 
 #[derive(Parser)]
 #[command(version, about = "A local reverse proxy for coding agent APIs")]
@@ -130,7 +132,7 @@ enum Command {
         #[arg(long, value_name = "CMD")]
         command: Option<String>,
 
-        /// Parse input as a full Anthropic or OpenAI JSON request payload
+        /// Parse input as a full Anthropic, OpenAI, or Gemini JSON request payload
         #[arg(long, value_enum)]
         protocol: Option<CompressProtocol>,
 
@@ -190,13 +192,16 @@ enum ShellAction {
 enum InitProtocol {
     Anthropic,
     Openai,
+    Gemini,
     Both,
+    All,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum InitPreset {
     Anthropic,
     Openai,
+    Gemini,
     Deepseek,
     Openrouter,
     Glm,
@@ -210,6 +215,7 @@ impl InitPreset {
         let id = match self {
             Self::Anthropic => "anthropic",
             Self::Openai => "openai",
+            Self::Gemini => "gemini",
             Self::Deepseek => "deepseek",
             Self::Openrouter => "openrouter",
             Self::Glm => "glm",
@@ -225,6 +231,7 @@ impl InitPreset {
 enum CompressProtocol {
     Anthropic,
     Openai,
+    Gemini,
 }
 
 impl From<CompressProtocol> for Protocol {
@@ -232,6 +239,7 @@ impl From<CompressProtocol> for Protocol {
         match value {
             CompressProtocol::Anthropic => Self::Anthropic,
             CompressProtocol::Openai => Self::OpenAi,
+            CompressProtocol::Gemini => Self::Gemini,
         }
     }
 }
@@ -294,7 +302,7 @@ fn chinese_help(command: clap::Command) -> clap::Command {
             chinese_help_flag(command)
                 .about("生成初始配置（自动识别本机上游，可选开启终端一键接管）")
                 .mut_arg("protocol", |arg| arg.help("直接选择上游协议"))
-                .mut_arg("preset", |arg| arg.help("按内置平台预设生成配置（deepseek / openrouter / glm / kimi / qwen / minimax 等）"))
+                .mut_arg("preset", |arg| arg.help("按内置平台预设生成配置（gemini / deepseek / openrouter / glm / kimi / qwen / minimax 等）"))
                 .mut_arg("force", |arg| arg.help("覆盖已有配置文件"))
         })
         .mut_subcommand("start", |command| {
@@ -359,7 +367,7 @@ fn chinese_help(command: clap::Command) -> clap::Command {
                 .mut_arg("json", |arg| arg.help("以 JSON 格式输出调试报告"))
                 .mut_arg("tool", |arg| arg.help("模拟工具名上下文（如 Bash、Grep、Glob、Read、mcp__github__list_issues）"))
                 .mut_arg("command", |arg| arg.help("模拟命令上下文（如 \"cargo build\"、\"pnpm install\"）"))
-                .mut_arg("protocol", |arg| arg.help("按完整 Anthropic 或 OpenAI 请求 JSON 解析并自动关联 tool_use / tool_calls"))
+                .mut_arg("protocol", |arg| arg.help("按完整 Anthropic、OpenAI 或 Gemini 请求 JSON 解析并自动关联工具调用上下文"))
                 .mut_arg("rules", |arg| arg.help("临时覆盖压缩规则列表（逗号分隔）"))
                 .mut_arg("min_chars", |arg| arg.help("临时覆盖兜底截断字符阈值（默认 2000）"))
                 .mut_arg("structured_min_chars", |arg| arg.help("临时覆盖结构化规则字符阈值（默认 800）"))
@@ -981,13 +989,36 @@ fn init(
                     detected.openai_source = None;
                 }
             }
+            if let Some(source) = &detected.gemini_source {
+                match language {
+                    Language::English => println!(
+                        "Detected Gemini upstream {} from {}.",
+                        detected.gemini_url, source
+                    ),
+                    Language::SimplifiedChinese => println!(
+                        "检测到现有 Gemini 上游：{}（来源：{}）",
+                        detected.gemini_url, source
+                    ),
+                }
+                if !prompt_yes_no(
+                    language.text("Use this upstream in Slim?", "直接在 Slim 中使用该上游？"),
+                    true,
+                    language,
+                )? {
+                    detected.gemini_url = OFFICIAL_GEMINI_URL.into();
+                    detected.gemini_source = None;
+                }
+            }
         }
 
         let has_anthropic = detected.has_anthropic_key || detected.anthropic_source.is_some();
         let has_openai = detected.has_openai_key || detected.openai_source.is_some();
-        let default = match (has_anthropic, has_openai) {
-            (true, true) => InitProtocol::Both,
-            (false, true) => InitProtocol::Openai,
+        let has_gemini = detected.has_gemini_key || detected.gemini_source.is_some();
+        let default = match (has_anthropic, has_openai, has_gemini) {
+            (_, _, true) if has_anthropic || has_openai => InitProtocol::All,
+            (false, false, true) => InitProtocol::Gemini,
+            (true, true, false) => InitProtocol::Both,
+            (false, true, false) => InitProtocol::Openai,
             _ => InitProtocol::Anthropic,
         };
         let protocol = match protocol {
@@ -1078,7 +1109,10 @@ fn render_starter_config(protocol: InitProtocol, detected: &DiscoveredUpstreams)
     let mut yaml = String::from(
         "server:\n  listen: 127.0.0.1:8787\n  first_byte_timeout: 15s\n\nproviders:\n",
     );
-    if matches!(protocol, InitProtocol::Anthropic | InitProtocol::Both) {
+    if matches!(
+        protocol,
+        InitProtocol::Anthropic | InitProtocol::Both | InitProtocol::All
+    ) {
         let use_env_key = detected.has_anthropic_key && detected.anthropic_source.is_none();
         yaml.push_str(&format!(
             "  - name: anthropic-main\n    protocol: anthropic\n    base_url: {}\n",
@@ -1091,7 +1125,10 @@ fn render_starter_config(protocol: InitProtocol, detected: &DiscoveredUpstreams)
         });
         append_builtin_pricing(&mut yaml, &detected.anthropic_url);
     }
-    if matches!(protocol, InitProtocol::Openai | InitProtocol::Both) {
+    if matches!(
+        protocol,
+        InitProtocol::Openai | InitProtocol::Both | InitProtocol::All
+    ) {
         let use_env_key = detected.has_openai_key && detected.openai_source.is_none();
         yaml.push_str(&format!(
             "  - name: openai-main\n    protocol: openai\n    base_url: {}\n",
@@ -1104,6 +1141,19 @@ fn render_starter_config(protocol: InitProtocol, detected: &DiscoveredUpstreams)
         });
         append_builtin_pricing(&mut yaml, &detected.openai_url);
     }
+    if matches!(protocol, InitProtocol::Gemini | InitProtocol::All) {
+        let use_env_key = detected.has_gemini_key && detected.gemini_source.is_none();
+        yaml.push_str(&format!(
+            "  - name: gemini-main\n    protocol: gemini\n    base_url: {}\n",
+            detected.gemini_url
+        ));
+        yaml.push_str(if use_env_key {
+            "    api_key: '${GEMINI_API_KEY}'\n"
+        } else {
+            "    forward_client_auth: true\n"
+        });
+        append_builtin_pricing(&mut yaml, &detected.gemini_url);
+    }
     yaml
 }
 
@@ -1112,12 +1162,20 @@ fn render_preset_config(
     protocol: Option<InitProtocol>,
     has_env_key: bool,
 ) -> String {
-    let resolved = protocol.unwrap_or(match (preset.anthropic_base_url, preset.openai_base_url) {
-        (Some(_), Some(_)) => InitProtocol::Both,
-        (Some(_), None) => InitProtocol::Anthropic,
-        (None, Some(_)) => InitProtocol::Openai,
-        (None, None) => InitProtocol::Openai,
-    });
+    let resolved = protocol.unwrap_or(
+        match (
+            preset.anthropic_base_url,
+            preset.openai_base_url,
+            preset.gemini_base_url,
+        ) {
+            (None, _, Some(_)) => InitProtocol::Gemini,
+            (Some(_), Some(_), None) => InitProtocol::Both,
+            (Some(_), None, None) => InitProtocol::Anthropic,
+            (None, Some(_), None) => InitProtocol::Openai,
+            (Some(_), _, Some(_)) => InitProtocol::All,
+            (None, None, None) => InitProtocol::Openai,
+        },
+    );
     let mut yaml = format!(
         "# Slim preset: {} (env: {})\nserver:\n  listen: 127.0.0.1:8787\n  first_byte_timeout: 15s\n\nproviders:\n",
         preset.display_name, preset.api_key_env
@@ -1130,13 +1188,21 @@ fn render_preset_config(
             preset.api_key_env
         )
     };
-    let include_anthropic = matches!(resolved, InitProtocol::Anthropic | InitProtocol::Both)
-        && preset.anthropic_base_url.is_some();
-    let include_openai = matches!(resolved, InitProtocol::Openai | InitProtocol::Both)
-        && preset.openai_base_url.is_some();
+    let include_anthropic = matches!(
+        resolved,
+        InitProtocol::Anthropic | InitProtocol::Both | InitProtocol::All
+    ) && preset.anthropic_base_url.is_some();
+    let include_openai = matches!(
+        resolved,
+        InitProtocol::Openai | InitProtocol::Both | InitProtocol::All
+    ) && preset.openai_base_url.is_some();
+    let include_gemini = matches!(resolved, InitProtocol::Gemini | InitProtocol::All)
+        && preset.gemini_base_url.is_some();
+    let total =
+        usize::from(include_anthropic) + usize::from(include_openai) + usize::from(include_gemini);
 
     if include_anthropic && let Some(url) = preset.anthropic_base_url {
-        let name = if include_openai {
+        let name = if total > 1 {
             format!("{}-anthropic", preset.id)
         } else {
             preset.id.to_owned()
@@ -1147,7 +1213,7 @@ fn render_preset_config(
         append_starter_prices(&mut yaml, preset);
     }
     if include_openai && let Some(url) = preset.openai_base_url {
-        let name = if include_anthropic {
+        let name = if total > 1 {
             format!("{}-openai", preset.id)
         } else {
             preset.id.to_owned()
@@ -1157,17 +1223,26 @@ fn render_preset_config(
         ));
         append_starter_prices(&mut yaml, preset);
     }
-    // If user requested --protocol anthropic on an OpenAI-only preset (or vice versa),
-    // fall back to the available endpoint so Slim can bridge Anthropic -> OpenAI transparently.
-    if !include_anthropic
-        && !include_openai
-        && let Some(url) = preset.openai_base_url.or(preset.anthropic_base_url)
-    {
-        let proto = if preset.openai_base_url.is_some() {
-            "openai"
+    if include_gemini && let Some(url) = preset.gemini_base_url {
+        let name = if total > 1 {
+            format!("{}-gemini", preset.id)
         } else {
-            "anthropic"
+            preset.id.to_owned()
         };
+        yaml.push_str(&format!(
+            "  - name: {name}\n    protocol: gemini\n    base_url: {url}\n{auth_line}"
+        ));
+        append_starter_prices(&mut yaml, preset);
+    }
+    // If user requested --protocol anthropic on an OpenAI-only preset (or vice versa),
+    // fall back to the available endpoint so Slim can still generate a valid config.
+    if total == 0
+        && let Some((proto, url)) = preset
+            .openai_base_url
+            .map(|url| ("openai", url))
+            .or_else(|| preset.anthropic_base_url.map(|url| ("anthropic", url)))
+            .or_else(|| preset.gemini_base_url.map(|url| ("gemini", url)))
+    {
         yaml.push_str(&format!(
             "  - name: {}\n    protocol: {proto}\n    base_url: {url}\n{auth_line}",
             preset.id
@@ -1202,8 +1277,12 @@ fn prompt_protocol(default: InitProtocol, language: Language) -> Result<InitProt
         .expect("all protocols are selectable");
     let name = name.get_name();
     match language {
-        Language::English => print!("Upstream protocol [anthropic/openai/both] (default {name}): "),
-        Language::SimplifiedChinese => print!("上游协议 [anthropic/openai/both]（默认 {name}）："),
+        Language::English => {
+            print!("Upstream protocol [anthropic/openai/gemini/both/all] (default {name}): ")
+        }
+        Language::SimplifiedChinese => {
+            print!("上游协议 [anthropic/openai/gemini/both/all]（默认 {name}）：")
+        }
     }
     io::stdout().flush()?;
     let mut input = String::new();
@@ -1213,7 +1292,9 @@ fn prompt_protocol(default: InitProtocol, language: Language) -> Result<InitProt
     }
     InitProtocol::from_str(input.trim(), true).map_err(|error| match language {
         Language::English => anyhow::Error::msg(error),
-        Language::SimplifiedChinese => anyhow::anyhow!("上游协议可选 anthropic、openai 或 both"),
+        Language::SimplifiedChinese => {
+            anyhow::anyhow!("上游协议可选 anthropic、openai、gemini、both 或 all")
+        }
     })
 }
 
@@ -1253,8 +1334,11 @@ mod tests {
             anthropic_source: Some("~/.claude/settings.json".into()),
             openai_url: "https://api.deepseek.com/v1".into(),
             openai_source: Some("~/.codex/config.toml".into()),
+            gemini_url: OFFICIAL_GEMINI_URL.into(),
+            gemini_source: None,
             has_anthropic_key: false,
             has_openai_key: false,
+            has_gemini_key: false,
         };
         let yaml = render_starter_config(InitProtocol::Both, &detected);
         let config = Config::from_yaml(&yaml)?;
@@ -1271,6 +1355,16 @@ mod tests {
         assert!(config.providers[1].forward_client_auth);
         assert!(config.providers[0].pricing.contains_key("deepseek-v4-pro"));
         assert!(config.providers[1].pricing.contains_key("deepseek-flash"));
+
+        let all_yaml = render_starter_config(InitProtocol::All, &detected);
+        let all_config = Config::from_yaml(&all_yaml)?;
+        assert_eq!(all_config.providers.len(), 3);
+        assert_eq!(all_config.providers[2].protocol, Protocol::Gemini);
+        assert!(
+            all_config.providers[2]
+                .pricing
+                .contains_key("gemini-2.5-pro")
+        );
         Ok(())
     }
 
@@ -1288,6 +1382,16 @@ mod tests {
         let glm_config = Config::from_yaml(&glm_yaml)?;
         assert_eq!(glm_config.providers.len(), 2);
         assert!(glm_config.providers[0].pricing.contains_key("glm-4.7"));
+
+        let gemini_yaml = render_preset_config(preset_by_id("gemini").unwrap(), None, false);
+        let gemini_config = Config::from_yaml(&gemini_yaml)?;
+        assert_eq!(gemini_config.providers.len(), 1);
+        assert_eq!(gemini_config.providers[0].protocol, Protocol::Gemini);
+        assert!(
+            gemini_config.providers[0]
+                .pricing
+                .contains_key("gemini-2.5-pro")
+        );
         Ok(())
     }
 }
