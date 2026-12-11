@@ -11,6 +11,7 @@ compression:
     - strip_ansi
     - collapse_test_pass
     - collapse_build_logs
+    - compact_lint_diagnostics
     - filter_lockfile_diff
     - compact_search_results
     - collapse_repeated_lines
@@ -18,6 +19,10 @@ compression:
     - compact_mcp_json
     - truncate_json_array
     - head_tail_truncate
+  # 可选：跳过指定工具的所有压缩规则（含兜底截断，支持 * 通配符，不区分大小写）
+  # skip_tools:
+  #   - Read
+  #   - "mcp__db__*"
 
 storage:
   blob_max_bytes: 1073741824
@@ -52,6 +57,10 @@ providers:
   #   tier: 2
   #   model_map:
   #     "claude-sonnet-4-6": "anthropic/claude-sonnet-4.6"
+  #   # 可选：上游自定义 HTTP 请求头（支持 ${ENV_VAR} 占位符，Debug 日志自动脱敏）
+  #   extra_headers:
+  #     HTTP-Referer: "https://your-app.example"
+  #     X-Title: "Slim"
 
   # - name: openai-main
   #   protocol: openai

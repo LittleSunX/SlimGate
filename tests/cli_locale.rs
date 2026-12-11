@@ -33,6 +33,15 @@ fn help_uses_environment_language_and_honors_explicit_overrides() {
     let compress_en = help(&["compress", "--lang=en", "--help"], "zh-CN");
     assert!(compress_en.contains("--dry-run"));
     assert!(compress_en.contains("--structured-min-chars"));
+
+    let doctor_zh = help(&["doctor", "--lang=zh-CN", "--help"], "en");
+    assert!(doctor_zh.contains("--probe"));
+    assert!(doctor_zh.contains("连通性"));
+
+    let blobs_zh = help(&["blobs", "--lang=zh-CN", "--help"], "en");
+    assert!(blobs_zh.contains("list"));
+    assert!(blobs_zh.contains("show"));
+    assert!(blobs_zh.contains("clean"));
 }
 
 #[test]

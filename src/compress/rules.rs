@@ -1,4 +1,8 @@
-use std::{borrow::Cow, collections::BTreeMap, fmt::Write};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 use serde_json::Value;
 
@@ -9,6 +13,7 @@ pub(super) enum BuiltinRule {
     StripAnsi,
     CollapseTestPass,
     CollapseBuildLogs,
+    CompactLintDiagnostics,
     FilterLockfileDiff,
     CompactSearchResults,
     CollapseRepeatedLines,
@@ -24,6 +29,7 @@ impl BuiltinRule {
             "strip_ansi" => Some(Self::StripAnsi),
             "collapse_test_pass" => Some(Self::CollapseTestPass),
             "collapse_build_logs" => Some(Self::CollapseBuildLogs),
+            "compact_lint_diagnostics" => Some(Self::CompactLintDiagnostics),
             "filter_lockfile_diff" => Some(Self::FilterLockfileDiff),
             "compact_search_results" => Some(Self::CompactSearchResults),
             "collapse_repeated_lines" => Some(Self::CollapseRepeatedLines),
@@ -40,6 +46,7 @@ impl BuiltinRule {
             Self::StripAnsi => "strip_ansi",
             Self::CollapseTestPass => "collapse_test_pass",
             Self::CollapseBuildLogs => "collapse_build_logs",
+            Self::CompactLintDiagnostics => "compact_lint_diagnostics",
             Self::FilterLockfileDiff => "filter_lockfile_diff",
             Self::CompactSearchResults => "compact_search_results",
             Self::CollapseRepeatedLines => "collapse_repeated_lines",
@@ -65,6 +72,7 @@ impl CompressionRule for BuiltinRule {
             Self::StripAnsi => clean_terminal(input),
             Self::CollapseTestPass => collapse_test_pass(input),
             Self::CollapseBuildLogs => collapse_build_logs(input, context),
+            Self::CompactLintDiagnostics => compact_lint_diagnostics(input),
             Self::FilterLockfileDiff => filter_lockfile_diff(input),
             Self::CompactSearchResults => compact_search_results(input, context),
             Self::CollapseRepeatedLines => collapse_repeated_lines(input),
@@ -1173,4 +1181,680 @@ fn append_omission(output: &mut String, count: &mut usize, kind: &str) {
     if *count > 0 {
         let _ = writeln!(output, "[Slim omitted {} {kind}]", std::mem::take(count));
     }
+}
+
+#[derive(Default)]
+struct OmittedDiagnosticGroup {
+    omitted: usize,
+    files: BTreeSet<String>,
+}
+
+fn compact_lint_diagnostics(input: &str) -> Option<String> {
+    if let Some(compacted) = compact_rust_diagnostics(input) {
+        return Some(compacted);
+    }
+    compact_line_diagnostics(input)
+}
+
+fn compact_rust_diagnostics(input: &str) -> Option<String> {
+    if !input.contains(" --> ") {
+        return None;
+    }
+    let lines: Vec<&str> = input.split_inclusive('\n').collect();
+    if lines.len() < 12 {
+        return None;
+    }
+
+    const KEEP_PER_CODE: usize = 3;
+    const MIN_TOTAL_DIAGS: usize = 6;
+
+    // Parse into spans: either a Rust diagnostic block or a plain line.
+    enum Span<'a> {
+        Plain(&'a str),
+        Diag {
+            code: String,
+            file: Option<String>,
+            start: usize,
+            end: usize,
+        },
+    }
+
+    let mut spans = Vec::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_diags = 0usize;
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim_end_matches(['\r', '\n']);
+        if is_rust_diag_header(trimmed)
+            && i + 1 < lines.len()
+            && lines[i + 1].trim_start().starts_with("--> ")
+        {
+            let start = i;
+            let file = lines[i + 1]
+                .trim_start()
+                .strip_prefix("--> ")
+                .map(|loc| extract_location_file(loc.trim()));
+            i += 2;
+            while i < lines.len() {
+                let next = lines[i].trim_end_matches(['\r', '\n']);
+                if next.trim().is_empty() {
+                    i += 1;
+                    break;
+                }
+                if is_rust_diag_header(next)
+                    && i + 1 < lines.len()
+                    && lines[i + 1].trim_start().starts_with("--> ")
+                {
+                    break;
+                }
+                i += 1;
+            }
+            let code = extract_rust_diag_code(&lines[start..i]);
+            *counts.entry(code.clone()).or_default() += 1;
+            total_diags += 1;
+            spans.push(Span::Diag {
+                code,
+                file,
+                start,
+                end: i,
+            });
+        } else {
+            spans.push(Span::Plain(lines[i]));
+            i += 1;
+        }
+    }
+
+    if total_diags < MIN_TOTAL_DIAGS || !counts.values().any(|&c| c > KEEP_PER_CODE) {
+        return None;
+    }
+
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut omitted_groups: BTreeMap<String, OmittedDiagnosticGroup> = BTreeMap::new();
+    let mut omitted_total = 0usize;
+    let mut output = String::with_capacity(input.len());
+
+    // Find trailing plain summary lines (e.g. `warning: ... generated 12 warnings`) so we place the
+    // Slim summary cleanly before them.
+    let trailing_plain_start = spans
+        .iter()
+        .rposition(|span| matches!(span, Span::Diag { .. }))
+        .map_or(spans.len(), |idx| idx + 1);
+
+    for span in &spans[..trailing_plain_start] {
+        match span {
+            Span::Plain(line) => output.push_str(line),
+            Span::Diag {
+                code,
+                file,
+                start,
+                end,
+            } => {
+                let count = seen.entry(code.clone()).or_default();
+                *count += 1;
+                if *count <= KEEP_PER_CODE {
+                    for line in &lines[*start..*end] {
+                        output.push_str(line);
+                    }
+                } else {
+                    omitted_total += 1;
+                    let group = omitted_groups.entry(code.clone()).or_default();
+                    group.omitted += 1;
+                    if let Some(path) = file {
+                        group.files.insert(path.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if omitted_total == 0 {
+        return None;
+    }
+
+    append_lint_omission_summary(&mut output, omitted_total, &omitted_groups, KEEP_PER_CODE);
+    for span in &spans[trailing_plain_start..] {
+        if let Span::Plain(line) = span {
+            output.push_str(line);
+        }
+    }
+
+    (output.len() < input.len()).then_some(output)
+}
+
+fn is_rust_diag_header(line: &str) -> bool {
+    (line.starts_with("warning: ") || line.starts_with("warning[") || line.starts_with("error[E"))
+        && !line.contains(" generated ")
+}
+
+fn extract_rust_diag_code(block: &[&str]) -> String {
+    let first = block[0].trim_end_matches(['\r', '\n']);
+    if let Some(rest) = first
+        .strip_prefix("error[")
+        .or_else(|| first.strip_prefix("warning["))
+        && let Some((code, _)) = rest.split_once(']')
+        && !code.is_empty()
+    {
+        return code.to_owned();
+    }
+    for line in &block[1..] {
+        let trimmed = line.trim();
+        for marker in ["#[warn(", "#[deny(", "#[forbid("] {
+            if let Some((_, after)) = trimmed.split_once(marker)
+                && let Some((lint, _)) = after.split_once(')')
+            {
+                let lint = lint.trim();
+                if !lint.is_empty() {
+                    return lint.to_owned();
+                }
+            }
+        }
+    }
+    let body = first.strip_prefix("warning: ").unwrap_or(first);
+    let prefix = body
+        .split_once('`')
+        .map_or(body, |(before, _)| before)
+        .trim_end_matches([':', ' ']);
+    if prefix.is_empty() {
+        "warning".into()
+    } else {
+        format!("warning: {prefix}")
+    }
+}
+
+fn extract_location_file(location: &str) -> String {
+    let mut parts = location.rsplitn(3, ':');
+    let last = parts.next();
+    let second = parts.next();
+    let rest = parts.next();
+    if let (Some(col), Some(line), Some(path)) = (last, second, rest)
+        && col.chars().all(|c| c.is_ascii_digit())
+        && line.chars().all(|c| c.is_ascii_digit())
+    {
+        return path.to_owned();
+    }
+    location.to_owned()
+}
+
+struct ParsedLineDiag {
+    code: String,
+    file: Option<String>,
+    line_num: Option<u32>,
+    is_eslint: bool,
+}
+
+fn compact_line_diagnostics(input: &str) -> Option<String> {
+    const KEEP_PER_CODE: usize = 3;
+    const MIN_TOTAL_DIAGS: usize = 6;
+
+    let lines: Vec<&str> = input.split_inclusive('\n').collect();
+    if lines.len() < MIN_TOTAL_DIAGS {
+        return None;
+    }
+
+    // Pass 1: count diagnostics per code across the input.
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_diags = 0usize;
+    let mut current_eslint_file: Option<&str> = None;
+    let mut parsed: Vec<Option<ParsedLineDiag>> = Vec::with_capacity(lines.len());
+
+    for &raw_line in &lines {
+        let trimmed = raw_line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            current_eslint_file = None;
+            parsed.push(None);
+            continue;
+        }
+        if let Some(diag) = parse_line_diagnostic(trimmed, current_eslint_file) {
+            *counts.entry(diag.code.clone()).or_default() += 1;
+            total_diags += 1;
+            parsed.push(Some(diag));
+            continue;
+        }
+        if looks_like_eslint_file_header(trimmed) {
+            current_eslint_file = Some(trimmed);
+        } else if !trimmed.starts_with([' ', '\t']) {
+            current_eslint_file = None;
+        }
+        parsed.push(None);
+    }
+
+    if total_diags < MIN_TOTAL_DIAGS || !counts.values().any(|&c| c > KEEP_PER_CODE) {
+        return None;
+    }
+
+    // Pass 2: rebuild output, keeping first KEEP_PER_CODE occurrences per code and pruning
+    // continuation lines, mypy notes for omitted errors, and orphan ESLint file headers.
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut omitted_groups: BTreeMap<String, OmittedDiagnosticGroup> = BTreeMap::new();
+    let mut omitted_total = 0usize;
+    let mut output = String::with_capacity(input.len());
+
+    let last_diag_idx = parsed
+        .iter()
+        .rposition(Option::is_some)
+        .unwrap_or(lines.len().saturating_sub(1));
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_end_matches(['\r', '\n']);
+
+        // Handle ESLint section (file header followed by indented ESLint diagnostics).
+        if parsed[i].is_none()
+            && looks_like_eslint_file_header(trimmed)
+            && i + 1 < lines.len()
+            && parsed[i + 1].as_ref().is_some_and(|d| d.is_eslint)
+        {
+            let header_line = lines[i];
+            let mut section_kept = String::new();
+            let mut j = i + 1;
+            while j < lines.len() {
+                if let Some(ref diag) = parsed[j]
+                    && diag.is_eslint
+                {
+                    let count = seen.entry(diag.code.clone()).or_default();
+                    *count += 1;
+                    if *count <= KEEP_PER_CODE {
+                        section_kept.push_str(lines[j]);
+                    } else {
+                        omitted_total += 1;
+                        let group = omitted_groups.entry(diag.code.clone()).or_default();
+                        group.omitted += 1;
+                        if let Some(ref f) = diag.file {
+                            group.files.insert(f.clone());
+                        }
+                    }
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if !section_kept.is_empty() {
+                output.push_str(header_line);
+                output.push_str(&section_kept);
+            } else if j < lines.len() && lines[j].trim().is_empty() {
+                // Also drop the blank separator line after a completely omitted file section.
+                j += 1;
+            }
+            if i <= last_diag_idx && j > last_diag_idx {
+                append_lint_omission_summary(
+                    &mut output,
+                    omitted_total,
+                    &omitted_groups,
+                    KEEP_PER_CODE,
+                );
+            }
+            i = j;
+            continue;
+        }
+
+        if let Some(ref diag) = parsed[i] {
+            let count = seen.entry(diag.code.clone()).or_default();
+            *count += 1;
+            let keep = *count <= KEEP_PER_CODE;
+            if keep {
+                output.push_str(lines[i]);
+            } else {
+                omitted_total += 1;
+                let group = omitted_groups.entry(diag.code.clone()).or_default();
+                group.omitted += 1;
+                if let Some(ref f) = diag.file {
+                    group.files.insert(f.clone());
+                }
+            }
+            let diag_file = diag.file.as_deref();
+            let diag_line = diag.line_num;
+            let mut j = i + 1;
+            // Consume indented continuation lines (e.g. tsc multi-line type mismatch details) or
+            // immediately following mypy `file:line: note:` lines belonging to this diagnostic.
+            while j < lines.len() && parsed[j].is_none() {
+                let next_trimmed = lines[j].trim_end_matches(['\r', '\n']);
+                let is_indented_cont = !next_trimmed.trim().is_empty()
+                    && (next_trimmed.starts_with("  ") || next_trimmed.starts_with('\t'));
+                let is_matching_note = is_mypy_note_for(next_trimmed, diag_file, diag_line);
+                if is_indented_cont || is_matching_note {
+                    if keep {
+                        output.push_str(lines[j]);
+                    }
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if i <= last_diag_idx && j > last_diag_idx && omitted_total > 0 {
+                append_lint_omission_summary(
+                    &mut output,
+                    omitted_total,
+                    &omitted_groups,
+                    KEEP_PER_CODE,
+                );
+            }
+            i = j;
+            continue;
+        }
+
+        output.push_str(lines[i]);
+        i += 1;
+    }
+
+    if omitted_total == 0 {
+        return None;
+    }
+    (output.len() < input.len()).then_some(output)
+}
+
+fn append_lint_omission_summary(
+    output: &mut String,
+    omitted_total: usize,
+    groups: &BTreeMap<String, OmittedDiagnosticGroup>,
+    kept_per_code: usize,
+) {
+    if omitted_total == 0 {
+        return;
+    }
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    let _ = writeln!(
+        output,
+        "[Slim omitted {omitted_total} repeated lint diagnostics:"
+    );
+    for (code, group) in groups {
+        let files = group.files.len();
+        if files > 0 {
+            let unit = if files == 1 { "file" } else { "files" };
+            let _ = writeln!(
+                output,
+                "  - {code}: {} more across {files} {unit} ({kept_per_code} shown)",
+                group.omitted
+            );
+        } else {
+            let _ = writeln!(
+                output,
+                "  - {code}: {} more ({kept_per_code} shown)",
+                group.omitted
+            );
+        }
+    }
+    output.push_str("]\n");
+}
+
+fn parse_line_diagnostic(line: &str, current_eslint_file: Option<&str>) -> Option<ParsedLineDiag> {
+    if let Some(file) = current_eslint_file
+        && let Some(diag) = parse_eslint_line(line, file)
+    {
+        return Some(diag);
+    }
+    if let Some(diag) = parse_tsc_line(line) {
+        return Some(diag);
+    }
+    if let Some(diag) = parse_colon_diagnostic_line(line) {
+        return Some(diag);
+    }
+    None
+}
+
+fn looks_like_eslint_file_header(line: &str) -> bool {
+    if line.is_empty()
+        || line.starts_with([' ', '\t', '[', '-', '#', '✖', '×'])
+        || line.len() > 260
+        || line.contains("  ")
+    {
+        return false;
+    }
+    const EXTENSIONS: &[&str] = &[
+        ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".astro",
+        ".css", ".scss", ".less", ".json", ".py", ".rs", ".go",
+    ];
+    let lower = line.to_ascii_lowercase();
+    EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn parse_eslint_line(line: &str, file: &str) -> Option<ParsedLineDiag> {
+    if !line.starts_with([' ', '\t']) {
+        return None;
+    }
+    let trimmed = line.trim();
+    let (loc, rest) = trimmed.split_once(char::is_whitespace)?;
+    let (line_s, col_s) = loc.split_once(':')?;
+    if line_s.is_empty()
+        || col_s.is_empty()
+        || !line_s.bytes().all(|b| b.is_ascii_digit())
+        || !col_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let (severity, msg_and_rule) = rest.split_once(char::is_whitespace)?;
+    if !matches!(severity, "error" | "warning" | "warn") {
+        return None;
+    }
+    let msg_and_rule = msg_and_rule.trim();
+    let (msg, rule) = msg_and_rule.rsplit_once("  ")?;
+    let rule = rule.trim();
+    if msg.trim().is_empty() || !is_eslint_rule_id(rule) {
+        return None;
+    }
+    Some(ParsedLineDiag {
+        code: rule.to_owned(),
+        file: Some(file.to_owned()),
+        line_num: line_s.parse().ok(),
+        is_eslint: true,
+    })
+}
+
+fn is_eslint_rule_id(token: &str) -> bool {
+    if token.len() < 3 || token.len() > 96 || token.contains(char::is_whitespace) {
+        return false;
+    }
+    let has_separator = token.contains('-') || token.contains('/') || token.contains('_');
+    has_separator
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'@' | b'.'))
+}
+
+fn parse_tsc_line(line: &str) -> Option<ParsedLineDiag> {
+    // Format A: `src/app.ts(42,10): error TS2322: ...`
+    if let Some((file_and_loc, rest)) = line.split_once("): ")
+        && let Some((file, loc)) = file_and_loc.rsplit_once('(')
+        && let Some((line_s, col_s)) = loc.split_once(',')
+        && !file.is_empty()
+        && !line_s.is_empty()
+        && !col_s.is_empty()
+        && line_s.bytes().all(|b| b.is_ascii_digit())
+        && col_s.bytes().all(|b| b.is_ascii_digit())
+        && let Some(code) = extract_ts_code(rest)
+    {
+        return Some(ParsedLineDiag {
+            code,
+            file: Some(file.to_owned()),
+            line_num: line_s.parse().ok(),
+            is_eslint: false,
+        });
+    }
+    // Format B (`tsc --pretty`): `src/app.ts:42:10 - error TS2322: ...`
+    if let Some((loc_part, rest)) = line.split_once(" - ")
+        && let Some((file, line_num)) = split_file_line_col(loc_part)
+        && let Some(code) = extract_ts_code(rest)
+    {
+        return Some(ParsedLineDiag {
+            code,
+            file: Some(file.to_owned()),
+            line_num: Some(line_num),
+            is_eslint: false,
+        });
+    }
+    None
+}
+
+fn extract_ts_code(rest: &str) -> Option<String> {
+    let after_sev = rest
+        .strip_prefix("error ")
+        .or_else(|| rest.strip_prefix("warning "))?;
+    let (code, _) = after_sev.split_once(':')?;
+    let digits = code.strip_prefix("TS")?;
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some(code.to_owned())
+    } else {
+        None
+    }
+}
+
+fn parse_colon_diagnostic_line(line: &str) -> Option<ParsedLineDiag> {
+    // Handles:
+    // - Ruff / Flake8 / Pylint: `path.py:42:10: F401 'os' imported but unused`
+    // - Mypy: `path.py:42: error: Incompatible types [assignment]`
+    // - Pyright: `  path.py:42:10 - error: ... (reportGeneralTypeIssues)`
+    // - Rustc short: `src/a.rs:12:5: error[E0425]: ...`
+    let trimmed = line.trim_start();
+    if let Some((loc_part, rest)) = trimmed.split_once(" - ")
+        && (rest.starts_with("error:") || rest.starts_with("warning:"))
+        && let Some((file, line_num)) = split_file_line_col(loc_part)
+        && let Some(code) = extract_trailing_paren_code(rest)
+    {
+        return Some(ParsedLineDiag {
+            code,
+            file: Some(file.to_owned()),
+            line_num: Some(line_num),
+            is_eslint: false,
+        });
+    }
+
+    let (file, line_num, rest) = split_colon_location_and_body(trimmed)?;
+    // Rust short format: `error[E0425]: ...` or `warning[...]: ...`
+    if let Some(after) = rest
+        .strip_prefix("error[")
+        .or_else(|| rest.strip_prefix("warning["))
+        && let Some((code, _)) = after.split_once(']')
+        && !code.is_empty()
+    {
+        return Some(ParsedLineDiag {
+            code: code.to_owned(),
+            file: Some(file.to_owned()),
+            line_num: Some(line_num),
+            is_eslint: false,
+        });
+    }
+    // Mypy: `error: message [error-code]`
+    if (rest.starts_with("error:") || rest.starts_with("warning:"))
+        && let Some(code) = extract_trailing_bracket_code(rest)
+    {
+        return Some(ParsedLineDiag {
+            code,
+            file: Some(file.to_owned()),
+            line_num: Some(line_num),
+            is_eslint: false,
+        });
+    }
+    // Ruff / Flake8 / Pylint: `<CODE> message` or `<CODE>: message`
+    let token = rest
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(':')
+        .trim_matches(['[', ']']);
+    if is_lint_rule_code(token) {
+        return Some(ParsedLineDiag {
+            code: token.to_owned(),
+            file: Some(file.to_owned()),
+            line_num: Some(line_num),
+            is_eslint: false,
+        });
+    }
+    None
+}
+
+fn split_file_line_col(loc: &str) -> Option<(&str, u32)> {
+    let (prefix, col_s) = loc.rsplit_once(':')?;
+    if col_s.is_empty() || !col_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (file, line_s) = prefix.rsplit_once(':')?;
+    if file.is_empty() || line_s.is_empty() || !line_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((file, line_s.parse().ok()?))
+}
+
+fn split_colon_location_and_body(line: &str) -> Option<(&str, u32, &str)> {
+    let bytes = line.as_bytes();
+    // Skip optional Windows drive prefix like `C:\`.
+    let start = if bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        2
+    } else {
+        0
+    };
+    let rel_colon = line[start..].find(':')?;
+    let colon1 = start + rel_colon;
+    let file = &line[..colon1];
+    if file.is_empty() || file.contains(char::is_whitespace) {
+        return None;
+    }
+    let after1 = &line[colon1 + 1..];
+    let colon2 = after1.find(':')?;
+    let line_s = &after1[..colon2];
+    if line_s.is_empty() || !line_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let line_num: u32 = line_s.parse().ok()?;
+    let after2 = &after1[colon2 + 1..];
+    // Optional `:col:` before `: body`
+    if let Some(colon3) = after2.find(':')
+        && !after2[..colon3].is_empty()
+        && after2[..colon3].bytes().all(|b| b.is_ascii_digit())
+    {
+        let body = after2[colon3 + 1..].trim_start();
+        if !body.is_empty() {
+            return Some((file, line_num, body));
+        }
+    }
+    let body = after2.trim_start();
+    (!body.is_empty()).then_some((file, line_num, body))
+}
+
+fn extract_trailing_bracket_code(text: &str) -> Option<String> {
+    let trimmed = text.trim_end();
+    let stripped = trimmed.strip_suffix(']')?;
+    let (_, code) = stripped.rsplit_once('[')?;
+    if (2..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        Some(code.to_owned())
+    } else {
+        None
+    }
+}
+
+fn extract_trailing_paren_code(text: &str) -> Option<String> {
+    let trimmed = text.trim_end();
+    let stripped = trimmed.strip_suffix(')')?;
+    let (_, code) = stripped.rsplit_once('(')?;
+    if code.starts_with("report")
+        && code.len() <= 64
+        && code.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        Some(code.to_owned())
+    } else {
+        None
+    }
+}
+
+fn is_lint_rule_code(token: &str) -> bool {
+    let prefix_len = token.bytes().take_while(|b| b.is_ascii_uppercase()).count();
+    let rest = &token[prefix_len..];
+    (1..=5).contains(&prefix_len)
+        && (2..=5).contains(&rest.len())
+        && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_mypy_note_for(line: &str, file: Option<&str>, line_num: Option<u32>) -> bool {
+    let (Some(file), Some(line_num)) = (file, line_num) else {
+        return false;
+    };
+    let Some((note_file, note_line, body)) = split_colon_location_and_body(line) else {
+        return false;
+    };
+    note_file == file && note_line == line_num && body.starts_with("note:")
 }

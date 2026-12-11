@@ -25,6 +25,7 @@ use slim::{
 use tracing_subscriber::EnvFilter;
 
 mod agents;
+mod diagnostics;
 mod service;
 mod shell;
 
@@ -147,6 +148,51 @@ enum Command {
         /// Override structured rule threshold in Unicode characters (default: 800)
         #[arg(long, value_name = "CHARS")]
         structured_min_chars: Option<usize>,
+    },
+    /// Diagnose configuration, daemon status, storage usage, and optional upstream reachability
+    Doctor {
+        /// Probe each configured upstream's models endpoint for live reachability and latency
+        #[arg(long)]
+        probe: bool,
+
+        /// Print machine-readable JSON diagnostic report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect and clean saved overflow output blobs
+    Blobs {
+        #[command(subcommand)]
+        action: BlobAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlobAction {
+    /// List saved overflow output blobs
+    List {
+        /// Maximum number of recent blobs to display
+        #[arg(long, default_value_t = 20, value_name = "N")]
+        limit: usize,
+
+        /// Print machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the raw content of a saved blob by full hash or unique prefix
+    Show {
+        /// Blob SHA-256 hash or prefix (at least 6 hex characters)
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+    /// Remove saved blobs older than N days or remove all blobs
+    Clean {
+        /// Delete blobs older than this many days
+        #[arg(long, value_name = "DAYS", conflicts_with = "all")]
+        days: Option<u64>,
+
+        /// Delete all saved blobs
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -371,6 +417,35 @@ fn chinese_help(command: clap::Command) -> clap::Command {
                 .mut_arg("rules", |arg| arg.help("临时覆盖压缩规则列表（逗号分隔）"))
                 .mut_arg("min_chars", |arg| arg.help("临时覆盖兜底截断字符阈值（默认 2000）"))
                 .mut_arg("structured_min_chars", |arg| arg.help("临时覆盖结构化规则字符阈值（默认 800）"))
+        })
+        .mut_subcommand("doctor", |command| {
+            chinese_help_flag(command)
+                .about("一键检查配置文件、后台服务、Shell 集成、存储占用与上游连通性")
+                .mut_arg("probe", |arg| arg.help("向各上游模型端点发送探测请求，检查实时连通性与延迟"))
+                .mut_arg("json", |arg| arg.help("以 JSON 格式输出自检报告"))
+        })
+        .mut_subcommand("blobs", |command| {
+            chinese_help_flag(command)
+                .about("查看与清理超长工具输出的原始快照文件")
+                .help_template("{about-with-newline}\n用法：{usage}\n\n命令：\n{subcommands}\n\n选项：\n{options}\n")
+                .mut_subcommand("list", |sub| {
+                    chinese_help_flag(sub)
+                        .about("列出已保存的原始输出快照")
+                        .mut_arg("limit", |arg| arg.help("最多显示的快照条数（默认 20）"))
+                        .mut_arg("json", |arg| arg.help("以 JSON 格式输出"))
+                })
+                .mut_subcommand("show", |sub| {
+                    chinese_help_flag(sub)
+                        .about("按完整哈希或前缀查看指定快照的原始内容")
+                        .help_template("{about-with-newline}\n用法：{usage}\n\n参数：\n{positionals}\n\n选项：\n{options}\n")
+                        .mut_arg("id", |arg| arg.help("快照 SHA-256 哈希或至少 6 位十六进制前缀"))
+                })
+                .mut_subcommand("clean", |sub| {
+                    chinese_help_flag(sub)
+                        .about("按保留天数或全部清理已保存的快照")
+                        .mut_arg("days", |arg| arg.help("删除早于指定天数的快照"))
+                        .mut_arg("all", |arg| arg.help("删除全部已保存的快照"))
+                })
         });
     command.build();
     command.mut_subcommand("help", |command| command.about("显示帮助或指定命令的帮助"))
@@ -417,11 +492,18 @@ async fn run(cli: Cli, language: Language) -> Result<()> {
             session,
             json,
         } => run_stats(&service::db_path(&data_dir), days, session, json, language),
-        Command::Top { session } => tui::run_session_with_language(
-            &service::db_path(&data_dir),
-            session.as_deref(),
-            language,
-        ),
+        Command::Top { session } => {
+            let budget = Config::load(&path)
+                .ok()
+                .map(|config| config.budget)
+                .filter(slim::config::Budget::is_enabled);
+            tui::run_session_with_options(
+                &service::db_path(&data_dir),
+                session.as_deref(),
+                language,
+                budget,
+            )
+        }
         Command::Wrap { command } => {
             init_logging();
             std::process::exit(service::wrap(&path, &data_dir, &command, language).await?);
@@ -453,6 +535,18 @@ async fn run(cli: Cli, language: Language) -> Result<()> {
             },
             language,
         ),
+        Command::Doctor { probe, json } => {
+            diagnostics::run_doctor(&path, &data_dir, probe, json, language).await
+        }
+        Command::Blobs { action } => match action {
+            BlobAction::List { limit, json } => {
+                diagnostics::run_blobs_list(&data_dir, limit, json, language)
+            }
+            BlobAction::Show { id } => diagnostics::run_blobs_show(&data_dir, &id, language),
+            BlobAction::Clean { days, all } => {
+                diagnostics::run_blobs_clean(&data_dir, days, all, language)
+            }
+        },
     }
 }
 

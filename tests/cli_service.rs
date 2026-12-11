@@ -7,7 +7,11 @@ use std::{
     time::Duration,
 };
 
-use axum::{Json, Router, routing::post};
+use axum::{
+    Json, Router,
+    http::HeaderMap,
+    routing::{get, post},
+};
 use serde_json::Value;
 use tempfile::NamedTempFile;
 use tokio::{
@@ -652,6 +656,118 @@ async fn wrap_disable_env_runs_command_directly_without_config() -> anyhow::Resu
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(marker.is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_probes_upstreams_and_blobs_lists_shows_and_cleans() -> anyhow::Result<()> {
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_address = upstream.local_addr()?;
+    tokio::spawn(async move {
+        let router = Router::new().route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer probe-secret-key");
+                assert_eq!(headers["x-title"], "Slim Probe");
+                Json(serde_json::json!({ "data": [{ "id": "gpt-5.4" }] }))
+            }),
+        );
+        axum::serve(upstream, router).await.unwrap();
+    });
+
+    let scratch = tempfile::tempdir()?;
+    let data_dir = scratch.path().join("data");
+    let blobs_dir = data_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)?;
+    let hash_a = "a".repeat(64);
+    let hash_b = "b".repeat(64);
+    fs::write(
+        blobs_dir.join(format!("{hash_a}.txt")),
+        "first blob line\nsecond line\n",
+    )?;
+    fs::write(
+        blobs_dir.join(format!("{hash_b}.txt")),
+        "another blob body\n",
+    )?;
+    fs::write(blobs_dir.join("ignored.log"), "not managed\n")?;
+
+    fs::write(
+        data_dir.join("config.yaml"),
+        format!(
+            "providers:\n  - name: mock\n    protocol: openai\n    base_url: 'http://{upstream_address}'\n    api_key: 'probe-secret-key'\n    extra_headers:\n      X-Title: 'Slim Probe'\ncompression:\n  skip_tools: ['Read']\n"
+        ),
+    )?;
+
+    // 1) slim doctor --probe --json
+    let doctor = timeout(
+        STARTUP_TIMEOUT,
+        cli(&data_dir)
+            .args(["doctor", "--probe", "--json"])
+            .output(),
+    )
+    .await??;
+    assert!(
+        doctor.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let doctor_stdout = String::from_utf8(doctor.stdout)?;
+    assert!(!doctor_stdout.contains("probe-secret-key"));
+    let report: Value = serde_json::from_str(&doctor_stdout)?;
+    assert_eq!(report["healthy"], true);
+    assert_eq!(report["config"]["valid"], true);
+    assert_eq!(report["config"]["skip_tools_count"], 1);
+    assert_eq!(report["storage"]["blobs_count"], 2);
+    assert_eq!(report["providers"][0]["name"], "mock");
+    assert_eq!(report["providers"][0]["extra_headers_count"], 1);
+    assert_eq!(report["providers"][0]["probe"]["reachable"], true);
+    assert_eq!(report["providers"][0]["probe"]["ok"], true);
+    assert_eq!(report["providers"][0]["probe"]["status"], 200);
+
+    // 2) slim blobs list --json
+    let listed = timeout(
+        STARTUP_TIMEOUT,
+        cli(&data_dir).args(["blobs", "list", "--json"]).output(),
+    )
+    .await??;
+    assert!(listed.status.success(), "{listed:?}");
+    let list_json: Value = serde_json::from_slice(&listed.stdout)?;
+    assert_eq!(list_json["total_count"], 2);
+    assert_eq!(list_json["shown"], 2);
+
+    // 3) slim blobs show <prefix>
+    let shown = timeout(
+        STARTUP_TIMEOUT,
+        cli(&data_dir).args(["blobs", "show", "aaaaaaaa"]).output(),
+    )
+    .await??;
+    assert!(shown.status.success(), "{shown:?}");
+    assert_eq!(
+        String::from_utf8(shown.stdout)?,
+        "first blob line\nsecond line\n"
+    );
+
+    // 4) slim blobs show rejects path traversal / invalid IDs
+    let rejected = timeout(
+        STARTUP_TIMEOUT,
+        cli(&data_dir)
+            .args(["blobs", "show", "../config.yaml"])
+            .output(),
+    )
+    .await??;
+    assert!(!rejected.status.success());
+
+    // 5) slim blobs clean --all removes managed blobs only
+    let cleaned = timeout(
+        STARTUP_TIMEOUT,
+        cli(&data_dir).args(["blobs", "clean", "--all"]).output(),
+    )
+    .await??;
+    assert!(cleaned.status.success(), "{cleaned:?}");
+    assert!(String::from_utf8_lossy(&cleaned.stdout).contains("Removed 2 blob(s)"));
+    assert!(!blobs_dir.join(format!("{hash_a}.txt")).exists());
+    assert!(!blobs_dir.join(format!("{hash_b}.txt")).exists());
+    assert!(blobs_dir.join("ignored.log").exists());
     Ok(())
 }
 

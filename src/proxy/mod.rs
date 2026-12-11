@@ -1138,6 +1138,15 @@ fn upstream_headers(
         headers.remove("x-api-key");
         headers.remove("x-goog-api-key");
     }
+    for (name, value) in &provider.extra_headers {
+        if let (Ok(header_name), Ok(mut header_value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            header_value.set_sensitive(true);
+            headers.insert(header_name, header_value);
+        }
+    }
     if let Some(key) = &provider.api_key {
         let (header, value) = match provider.protocol {
             Protocol::Anthropic => (HeaderName::from_static("x-api-key"), key.clone()),
@@ -1150,6 +1159,23 @@ fn upstream_headers(
         }
     }
     headers
+}
+
+pub fn probe_request_parts(provider: &Provider) -> (reqwest::Url, HeaderMap) {
+    let endpoint = match provider.protocol {
+        Protocol::Anthropic | Protocol::OpenAi => Endpoint::Models,
+        Protocol::Gemini => Endpoint::GeminiModels,
+    };
+    let mut incoming = HeaderMap::new();
+    if provider.protocol == Protocol::Anthropic {
+        incoming.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static("2023-06-01"),
+        );
+    }
+    let url = upstream_url(provider, endpoint, &Uri::from_static("/"), "");
+    let headers = upstream_headers(&incoming, provider, false, false);
+    (url, headers)
 }
 
 fn attach_budget_headers(headers: &mut HeaderMap, violation: BudgetViolation) {

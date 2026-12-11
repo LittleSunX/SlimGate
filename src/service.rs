@@ -593,6 +593,12 @@ fn detach(command: &mut std::process::Command) -> io::Result<()> {
     Ok(())
 }
 
+pub async fn daemon_status(data_dir: &Path) -> Option<(u32, SocketAddr)> {
+    active_daemon(data_dir)
+        .await
+        .map(|record| (record.pid, record.listen))
+}
+
 pub async fn status(data_dir: &Path, language: Language) -> Result<()> {
     match active_daemon(data_dir).await {
         Some(active) => match language {

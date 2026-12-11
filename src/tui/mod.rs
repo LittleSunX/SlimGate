@@ -20,7 +20,10 @@ use ratatui::{
 };
 
 use self::store::{Dashboard, DashboardReader, Recent, SessionSummary, Totals};
-use crate::locale::Language;
+use crate::{
+    config::{Budget, BudgetAction},
+    locale::Language,
+};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const HEADER: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
@@ -55,9 +58,37 @@ enum Overlay {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum TimeRange {
+    #[default]
+    Today,
+    Days7,
+    Days30,
+}
+
+impl TimeRange {
+    const fn days(self) -> u32 {
+        match self {
+            Self::Today => 1,
+            Self::Days7 => 7,
+            Self::Days30 => 30,
+        }
+    }
+
+    const fn next(self) -> Self {
+        match self {
+            Self::Today => Self::Days7,
+            Self::Days7 => Self::Days30,
+            Self::Days30 => Self::Today,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct UiState {
     session: Option<String>,
+    time_range: TimeRange,
+    budget: Option<Budget>,
     middle_tab: MiddleTab,
     selected_recent: usize,
     selected_recent_id: Option<i64>,
@@ -73,9 +104,10 @@ enum KeyAction {
 }
 
 impl UiState {
-    fn new(session: Option<String>) -> Self {
+    fn new(session: Option<String>, budget: Option<Budget>) -> Self {
         Self {
             session,
+            budget: budget.filter(Budget::is_enabled),
             ..Self::default()
         }
     }
@@ -138,6 +170,15 @@ pub fn run_session_with_language(
     session: Option<&str>,
     language: Language,
 ) -> Result<()> {
+    run_session_with_options(db_path, session, language, None)
+}
+
+pub fn run_session_with_options(
+    db_path: &Path,
+    session: Option<&str>,
+    language: Language,
+    budget: Option<Budget>,
+) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!(language.text(
             "slim top requires an interactive terminal",
@@ -153,7 +194,7 @@ pub fn run_session_with_language(
                 .context(language.text("Could not open the dashboard", "无法打开终端看板"));
         }
     };
-    let result = monitor(&mut terminal, db_path, session, language);
+    let result = monitor(&mut terminal, db_path, session, language, budget);
     let restored = ratatui::try_restore()
         .context(language.text("Could not restore the terminal", "无法恢复终端"));
     result.and(restored)
@@ -164,15 +205,16 @@ fn monitor(
     db_path: &Path,
     session: Option<&str>,
     mut language: Language,
+    budget: Option<Budget>,
 ) -> Result<()> {
-    let mut state = UiState::new(session.map(str::to_owned));
+    let mut state = UiState::new(session.map(str::to_owned), budget);
     let mut next_refresh = Instant::now();
     let mut dashboard = Ok(None);
     let mut reader = DashboardReader::new(db_path);
     loop {
         let now = Instant::now();
         if now >= next_refresh {
-            dashboard = reader.read(state.session.as_deref());
+            dashboard = reader.read(state.session.as_deref(), state.time_range.days());
             if let Ok(Some(ref data)) = dashboard {
                 state.sync_with_dashboard(data);
             }
@@ -291,6 +333,10 @@ fn handle_key(
         KeyCode::Tab | KeyCode::Char('m' | 'M') => {
             state.middle_tab = state.middle_tab.toggle();
         }
+        KeyCode::Char('t' | 'T') if state.session.is_none() => {
+            state.time_range = state.time_range.next();
+            return KeyAction::RefreshNow;
+        }
         KeyCode::Char('s' | 'S' | '/') => {
             let sessions = dashboard.map_or(&[][..], |d| d.sessions.as_slice());
             let initial = state
@@ -387,23 +433,44 @@ fn draw(
         }
     };
 
+    let has_budget = state.budget.as_ref().is_some_and(Budget::is_enabled);
+    let summary_height = if has_budget { 6 } else { 5 };
+    let recent_min = if has_budget { 4 } else { 5 };
     let middle_rows = match state.middle_tab {
         MiddleTab::Channels => data.channels.len(),
         MiddleTab::Models => data.models.len(),
     };
-    let middle_height = (middle_rows.min(12) as u16 + 3).clamp(4, (main.height - 10).max(4));
+    let reserved = summary_height + recent_min;
+    let middle_height =
+        (middle_rows.min(12) as u16 + 3).clamp(4, main.height.saturating_sub(reserved).max(4));
     let [summary, middle, recent] = Layout::vertical([
-        Constraint::Length(5),
+        Constraint::Length(summary_height),
         Constraint::Length(middle_height),
-        Constraint::Min(5),
+        Constraint::Min(recent_min),
     ])
     .areas(main);
 
     let session = state.session.as_deref();
-    draw_summary(frame, summary, &data.totals, session, language);
+    draw_summary(
+        frame,
+        summary,
+        &data.totals,
+        data.today_cost_usd,
+        session,
+        state.time_range,
+        state.budget.as_ref(),
+        language,
+    );
     match state.middle_tab {
-        MiddleTab::Channels => draw_channels(frame, middle, data, language),
-        MiddleTab::Models => draw_models(frame, middle, data, session.is_some(), language),
+        MiddleTab::Channels => draw_channels(frame, middle, data, state.time_range, language),
+        MiddleTab::Models => draw_models(
+            frame,
+            middle,
+            data,
+            session.is_some(),
+            state.time_range,
+            language,
+        ),
     }
     draw_recent(frame, recent, data, state, language);
 
@@ -430,29 +497,48 @@ fn footer_hint(overlay: &Overlay, width: u16, language: Language) -> &'static st
             "Type to filter · ↑↓ Select · Enter Apply · Esc Cancel",
             "输入筛选 · ↑↓ 选择 · Enter 应用 · Esc 取消",
         ),
-        Overlay::None if width < 76 => language.text(
-            "↑↓ Enter:Detail M:Models S:Session L:中文 Q:Quit",
-            "↑↓ Enter:明细 M:模型 S:会话 L:EN Q:退出",
+        Overlay::None if width < 82 => language.text(
+            "↑↓ Enter:Detail M:Models T:Range S:Session L:中文 Q:Quit",
+            "↑↓ Enter:明细 M:模型 T:周期 S:会话 L:EN Q:退出",
         ),
         Overlay::None => language.text(
-            "↑↓ Select · Enter Detail · M Models/Channels · S Session · L 中文 · Q Quit",
-            "↑↓ 选择 · Enter 明细 · M 模型/渠道 · S 会话筛选 · L EN · Q 退出",
+            "↑↓ Select · Enter Detail · M Models · T 1d/7d/30d · S Session · L 中文 · Q Quit",
+            "↑↓ 选择 · Enter 明细 · M 模型/渠道 · T 1/7/30天 · S 会话 · L EN · Q 退出",
         ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_summary(
     frame: &mut Frame<'_>,
     area: Rect,
     totals: &Totals,
+    today_cost_usd: f64,
     session: Option<&str>,
+    time_range: TimeRange,
+    budget: Option<&Budget>,
     language: Language,
 ) {
     let title = session.map_or_else(
-        || {
-            language
-                .text(" Slim · Today (local) ", " Slim · 今日（本地时间） ")
-                .into()
+        || match time_range {
+            TimeRange::Today => language
+                .text(
+                    " Slim · Today (local) [T:7d] ",
+                    " Slim · 今日（本地时间）[T:7天] ",
+                )
+                .into(),
+            TimeRange::Days7 => language
+                .text(
+                    " Slim · Last 7 days [T:30d] ",
+                    " Slim · 最近 7 天 [T:30天] ",
+                )
+                .into(),
+            TimeRange::Days30 => language
+                .text(
+                    " Slim · Last 30 days [T:1d] ",
+                    " Slim · 最近 30 天 [T:今日] ",
+                )
+                .into(),
         },
         |id| {
             let scope = language.text("Session (all time)", "会话累计");
@@ -482,21 +568,117 @@ fn draw_summary(
             format!("预计节省 {savings} · {saved_tokens} 个词元 · 字节减少 {compression}")
         }
     };
+    let mut lines = vec![
+        Line::styled(spend, HEADER),
+        Line::raw(savings_line),
+        Line::raw(format!(
+            "{} {cache}",
+            language.text("Prompt cache read", "提示词缓存读取比例")
+        )),
+    ];
+    if let Some(budget) = budget.filter(|b| b.is_enabled()) {
+        lines.push(budget_progress_line(
+            budget,
+            today_cost_usd,
+            totals.cost_usd.unwrap_or(0.0),
+            session.is_some(),
+            area.width,
+            language,
+        ));
+    }
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::styled(spend, HEADER),
-            Line::raw(savings_line),
-            Line::raw(format!(
-                "{} {cache}",
-                language.text("Prompt cache read", "提示词缓存读取比例")
-            )),
-        ])
-        .block(Block::bordered().title(title)),
+        Paragraph::new(lines).block(Block::bordered().title(title)),
         area,
     );
 }
 
-fn draw_channels(frame: &mut Frame<'_>, area: Rect, data: &Dashboard, language: Language) {
+fn budget_progress_line(
+    budget: &Budget,
+    today_cost_usd: f64,
+    session_cost_usd: f64,
+    session_active: bool,
+    width: u16,
+    language: Language,
+) -> Line<'static> {
+    let action_label = match budget.action {
+        BudgetAction::Warn => language.text("warn", "告警"),
+        BudgetAction::FallbackTier => language.text("fallback", "降级"),
+        BudgetAction::Block => language.text("block", "阻断"),
+    };
+    let active_gauge = if session_active {
+        budget
+            .session_usd
+            .map(|limit| {
+                (
+                    language.text("Session budget", "会话预算"),
+                    session_cost_usd,
+                    limit,
+                )
+            })
+            .or_else(|| {
+                budget.daily_usd.map(|limit| {
+                    (
+                        language.text("Daily budget", "今日预算"),
+                        today_cost_usd,
+                        limit,
+                    )
+                })
+            })
+    } else {
+        budget.daily_usd.map(|limit| {
+            (
+                language.text("Daily budget", "今日预算"),
+                today_cost_usd,
+                limit,
+            )
+        })
+    };
+
+    let Some((label, spent, limit)) = active_gauge else {
+        let cap = budget.session_usd.unwrap_or(0.0);
+        return Line::styled(
+            format!(
+                "{} ${cap:.2} ({action_label})",
+                language.text("Session budget cap", "会话预算上限")
+            ),
+            Style::new().fg(Color::DarkGray),
+        );
+    };
+
+    let pct = if limit > 0.0 {
+        (spent / limit) * 100.0
+    } else {
+        0.0
+    };
+    let bar_slots: usize = if width >= 74 { 12 } else { 8 };
+    let filled = ((pct / 100.0).clamp(0.0, 1.0) * bar_slots as f64).round() as usize;
+    let bar = format!(
+        "[{}{}]",
+        "█".repeat(filled.min(bar_slots)),
+        "░".repeat(bar_slots.saturating_sub(filled))
+    );
+    let style = if pct >= 100.0 {
+        Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)
+    } else if pct >= 80.0 {
+        Style::new().fg(Color::Yellow)
+    } else {
+        Style::new().fg(Color::Green)
+    };
+    Line::from(vec![
+        Span::raw(format!("{label} ")),
+        Span::styled(bar, style),
+        Span::styled(format!(" {pct:.0}%"), style),
+        Span::raw(format!(" · ${spent:.2}/${limit:.2} ({action_label})")),
+    ])
+}
+
+fn draw_channels(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    data: &Dashboard,
+    time_range: TimeRange,
+    language: Language,
+) {
     let rows = data.channels.iter().map(|channel| {
         let health = health_cell(channel.health.as_deref(), language);
         let unit = language.text("ms", "毫秒");
@@ -517,10 +699,20 @@ fn draw_channels(frame: &mut Frame<'_>, area: Rect, data: &Dashboard, language: 
         ])
     });
     let shown = usize::from(area.height.saturating_sub(3));
-    let channel_title = language.text(
-        "All upstreams · today [M: Models]",
-        "今日上游概况 [M: 按模型费用]",
-    );
+    let channel_title = match time_range {
+        TimeRange::Today => language.text(
+            "All upstreams · today [M: Models]",
+            "今日上游概况 [M: 按模型费用]",
+        ),
+        TimeRange::Days7 => language.text(
+            "All upstreams · 7d [M: Models]",
+            "近 7 天上游概况 [M: 按模型费用]",
+        ),
+        TimeRange::Days30 => language.text(
+            "All upstreams · 30d [M: Models]",
+            "近 30 天上游概况 [M: 按模型费用]",
+        ),
+    };
     let title = if data.channels.len() > shown {
         format!(" {channel_title} ({shown}/{}) ", data.channels.len())
     } else {
@@ -553,6 +745,7 @@ fn draw_models(
     area: Rect,
     data: &Dashboard,
     session_filtered: bool,
+    time_range: TimeRange,
     language: Language,
 ) {
     let show_saved = area.width >= 82;
@@ -563,10 +756,20 @@ fn draw_models(
             "按模型费用聚合 · 本会话 [M: 上游渠道]",
         )
     } else {
-        language.text(
-            "Spend by model · today [M: Channels]",
-            "按模型费用聚合 · 今日 [M: 上游渠道]",
-        )
+        match time_range {
+            TimeRange::Today => language.text(
+                "Spend by model · today [M: Channels]",
+                "按模型费用聚合 · 今日 [M: 上游渠道]",
+            ),
+            TimeRange::Days7 => language.text(
+                "Spend by model · 7d [M: Channels]",
+                "按模型费用聚合 · 近 7 天 [M: 上游渠道]",
+            ),
+            TimeRange::Days30 => language.text(
+                "Spend by model · 30d [M: Channels]",
+                "按模型费用聚合 · 近 30 天 [M: 上游渠道]",
+            ),
+        }
     };
     let title = if data.models.len() > shown {
         format!(" {base_title} ({shown}/{}) ", data.models.len())

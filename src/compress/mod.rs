@@ -26,6 +26,7 @@ pub const RULE_NAMES: &[&str] = &[
     "strip_ansi",
     "collapse_test_pass",
     "collapse_build_logs",
+    "compact_lint_diagnostics",
     "filter_lockfile_diff",
     "compact_search_results",
     "collapse_repeated_lines",
@@ -36,7 +37,7 @@ pub const RULE_NAMES: &[&str] = &[
 ];
 
 // Change the format version when an implementation change can affect output bytes.
-const CACHE_VERSION: &str = "slim-compression-v5";
+const CACHE_VERSION: &str = "slim-compression-v6";
 const MAX_CACHE_VALUE_BYTES: usize = 16 * 1024;
 const MAX_COMMAND_CONTEXT_CHARS: usize = 512;
 
@@ -305,7 +306,7 @@ pub fn inspect_text(
         rules: Vec::new(),
         output: include_output.then(|| input.to_owned()),
     };
-    if !settings.enabled {
+    if !settings.enabled || settings.should_skip_tool(tool_context.tool_name.as_deref()) {
         return report;
     }
 
@@ -491,6 +492,9 @@ impl Compressor {
         pipeline: &Pipeline,
         storage: &Storage,
     ) -> Option<(Arc<str>, Option<PathBuf>)> {
+        if pipeline.should_skip_tool(tool_context.tool_name.as_deref()) {
+            return None;
+        }
         let entry_threshold = pipeline.entry_threshold()?;
         if input.len() <= entry_threshold || input.chars().nth(entry_threshold).is_none() {
             return None;
@@ -624,6 +628,7 @@ struct Pipeline {
     structured_min_chars: usize,
     save_overflow_blobs: bool,
     rules: Vec<BuiltinRule>,
+    skip_tools: Vec<String>,
 }
 
 impl Pipeline {
@@ -643,6 +648,17 @@ impl Pipeline {
                 Some(rule)
             })
             .collect::<Vec<_>>();
+        let skip_tools: Vec<String> = settings
+            .skip_tools
+            .iter()
+            .map(|pattern| pattern.trim().to_ascii_lowercase())
+            .filter(|pattern| !pattern.is_empty())
+            .collect();
+        hash.update((skip_tools.len() as u64).to_be_bytes());
+        for pattern in &skip_tools {
+            hash.update((pattern.len() as u64).to_be_bytes());
+            hash.update(pattern.as_bytes());
+        }
         if settings.save_overflow_blobs {
             hash.update([u8::MAX]);
             hash.update(data_dir.as_os_str().as_encoded_bytes());
@@ -654,7 +670,27 @@ impl Pipeline {
             save_overflow_blobs: settings.save_overflow_blobs
                 && rules.contains(&BuiltinRule::HeadTailTruncate),
             rules,
+            skip_tools,
         }
+    }
+
+    fn should_skip_tool(&self, tool_name: Option<&str>) -> bool {
+        let Some(name) = tool_name.map(str::trim).filter(|n| !n.is_empty()) else {
+            return false;
+        };
+        let lower = name.to_ascii_lowercase();
+        let leaf = lower
+            .rsplit_once("__")
+            .or_else(|| lower.rsplit_once(':'))
+            .or_else(|| lower.rsplit_once('/'))
+            .map_or(lower.as_str(), |(_, tail)| tail);
+        self.skip_tools.iter().any(|pat| {
+            if pat.contains("__") || pat.contains(':') || pat.contains('/') {
+                crate::config::glob_matches(pat, &lower)
+            } else {
+                crate::config::glob_matches(pat, &lower) || crate::config::glob_matches(pat, leaf)
+            }
+        })
     }
 
     fn entry_threshold(&self) -> Option<usize> {

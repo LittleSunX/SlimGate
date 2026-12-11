@@ -10,6 +10,7 @@ fn settings(names: &[&str], min_chars: usize, save_overflow_blobs: bool) -> Comp
         min_chars,
         structured_min_chars: min_chars,
         save_overflow_blobs,
+        skip_tools: Vec::new(),
     }
 }
 
@@ -839,6 +840,7 @@ fn compresses_gemini_function_response_with_context_and_records_blob_paths() {
         min_chars: 1_500,
         save_overflow_blobs: true,
         rules: vec!["collapse_build_logs".into(), "head_tail_truncate".into()],
+        skip_tools: Vec::new(),
     };
     let make_request = || {
         json!({
@@ -928,4 +930,188 @@ fn compresses_gemini_function_response_with_context_and_records_blob_paths() {
     let replay_stats = compressor.compress(&mut replay, Protocol::Gemini, &config);
     assert_eq!(replay, first);
     assert_eq!(replay_stats, stats);
+}
+
+#[test]
+fn skip_tools_bypasses_all_compression_including_head_tail_truncate() {
+    let temp = tempdir().unwrap();
+    let compressor = Compressor::new(temp.path());
+    let huge = "exact line that must not be touched\n".repeat(120);
+    let mut config = settings(
+        &["collapse_repeated_lines", "head_tail_truncate"],
+        200,
+        true,
+    );
+    config.skip_tools = vec!["Read".into(), "mcp__db__*".into()];
+
+    let mut req = json!({
+        "model": "claude-sonnet-4-6",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "tool_use", "id": "t_read", "name": "Read", "input": { "path": "a.rs" } },
+                    { "type": "tool_use", "id": "t_db", "name": "mcp__db__query", "input": { "sql": "SELECT 1" } },
+                    { "type": "tool_use", "id": "t_bash", "name": "Bash", "input": { "command": "echo hi" } }
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "t_read", "content": huge },
+                    { "type": "tool_result", "tool_use_id": "t_db", "content": huge },
+                    { "type": "tool_result", "tool_use_id": "t_bash", "content": huge }
+                ]
+            }
+        ]
+    });
+
+    let stats = compressor.compress(&mut req, Protocol::Anthropic, &config);
+    assert_eq!(stats.changed_blocks, 1);
+    assert_eq!(req["messages"][1]["content"][0]["content"], huge);
+    assert_eq!(req["messages"][1]["content"][1]["content"], huge);
+    assert_ne!(req["messages"][1]["content"][2]["content"], huge);
+
+    let report = inspect_text(
+        &huge,
+        &config,
+        &ToolCallContext {
+            tool_name: Some("mcp__db__describe".into()),
+            command: None,
+        },
+        true,
+    );
+    assert!(!report.changed);
+    assert_eq!(report.output.as_deref(), Some(huge.as_str()));
+}
+
+#[test]
+fn compacts_tsc_eslint_ruff_mypy_and_clippy_diagnostics_while_preserving_uniques() {
+    let config = settings(&["compact_lint_diagnostics"], 200, false);
+
+    // 1) TypeScript (`tsc`) with 10 TS2322 errors + 1 unique TS2304 + summary line
+    let mut tsc = String::new();
+    for i in 0..10 {
+        tsc.push_str(&format!(
+            "src/module_{}.ts({},5): error TS2322: Type 'string' is not assignable to type 'number'.\n  Overload 1 of 2 failed for arg {i}.\n",
+            i % 4,
+            i + 10
+        ));
+    }
+    tsc.push_str("src/entry.ts(3,1): error TS2304: Cannot find name 'MISSING_SYMBOL'.\n");
+    tsc.push_str("Found 11 errors in 5 files.\n");
+
+    let tsc_report = inspect_text(
+        &tsc,
+        &config,
+        &ToolCallContext {
+            tool_name: Some("Bash".into()),
+            command: Some("npx tsc --noEmit".into()),
+        },
+        true,
+    );
+    let tsc_out = tsc_report.output.unwrap();
+    assert!(tsc_report.changed, "{tsc_out}");
+    assert!(tsc_out.contains("TS2304"), "{tsc_out}");
+    assert!(tsc_out.contains("Found 11 errors in 5 files."), "{tsc_out}");
+    assert!(tsc_out.contains("TS2322: 7 more across"), "{tsc_out}");
+    assert!(!tsc_out.contains("arg 9."), "{tsc_out}");
+
+    // 2) ESLint stylish output across multiple files
+    let mut eslint = String::new();
+    for file_idx in 0..5 {
+        eslint.push_str(&format!("src/components/Widget{file_idx}.tsx\n"));
+        for line in 1..=3 {
+            eslint.push_str(&format!(
+                "  {}:4  error  Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any\n",
+                line * 10
+            ));
+        }
+        eslint.push('\n');
+    }
+    eslint.push_str("✖ 15 problems (15 errors, 0 warnings)\n");
+
+    let eslint_report = inspect_text(
+        &eslint,
+        &config,
+        &ToolCallContext {
+            tool_name: Some("Bash".into()),
+            command: Some("pnpm eslint src".into()),
+        },
+        true,
+    );
+    let eslint_out = eslint_report.output.unwrap();
+    assert!(eslint_report.changed, "{eslint_out}");
+    assert!(
+        eslint_out.contains("@typescript-eslint/no-explicit-any: 12 more across 4 files"),
+        "{eslint_out}"
+    );
+    assert!(!eslint_out.contains("Widget4.tsx"), "{eslint_out}");
+    assert!(eslint_out.contains("✖ 15 problems"), "{eslint_out}");
+
+    // 3) Ruff / Mypy output
+    let mut ruff = String::new();
+    for i in 0..9 {
+        ruff.push_str(&format!(
+            "app/service_{}.py:{}:1: F401 `typing.Any` imported but unused\n",
+            i % 3,
+            i + 1
+        ));
+    }
+    ruff.push_str("app/core.py:42:8: E999 SyntaxError: invalid syntax\n");
+    let ruff_report = inspect_text(
+        &ruff,
+        &config,
+        &ToolCallContext {
+            tool_name: Some("Bash".into()),
+            command: Some("ruff check .".into()),
+        },
+        true,
+    );
+    let ruff_out = ruff_report.output.unwrap();
+    assert!(ruff_report.changed, "{ruff_out}");
+    assert!(ruff_out.contains("F401: 6 more across"), "{ruff_out}");
+    assert!(ruff_out.contains("E999 SyntaxError"), "{ruff_out}");
+
+    // 4) Cargo clippy / rustc multi-line warning blocks
+    let mut clippy = String::new();
+    for i in 0..7 {
+        clippy.push_str(&format!(
+            "warning: unused variable: `item_{i}`\n  --> src/file_{}.rs:{}:9\n   |\n{0} |     let item_{i} = 1;\n   |         ^^^^^^ help: if this is intentional, prefix it with an underscore\n   |\n   = note: `#[warn(unused_variables)]` on by default\n\n",
+            i % 3,
+            i + 10
+        ));
+    }
+    clippy.push_str("warning: `slim` (lib) generated 7 warnings\n");
+    let clippy_report = inspect_text(
+        &clippy,
+        &config,
+        &ToolCallContext {
+            tool_name: Some("Bash".into()),
+            command: Some("cargo clippy".into()),
+        },
+        true,
+    );
+    let clippy_out = clippy_report.output.unwrap();
+    assert!(clippy_report.changed, "{clippy_out}");
+    assert!(
+        clippy_out.contains("unused_variables: 4 more across"),
+        "{clippy_out}"
+    );
+    assert!(
+        clippy_out.contains("warning: `slim` (lib) generated 7 warnings"),
+        "{clippy_out}"
+    );
+
+    // 5) File Read tool output must NEVER be touched by compact_lint_diagnostics.
+    let read_report = inspect_text(
+        &tsc,
+        &config,
+        &ToolCallContext {
+            tool_name: Some("Read".into()),
+            command: None,
+        },
+        true,
+    );
+    assert!(!read_report.changed);
 }

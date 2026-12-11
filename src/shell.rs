@@ -51,6 +51,34 @@ impl ShellKind {
             Self::Bash | Self::Zsh => format!("source {}", profile.display()),
         }
     }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PowerShell => "powershell",
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+        }
+    }
+}
+
+pub fn integration_status(
+    shell: Option<ShellKind>,
+    profile_override: Option<&Path>,
+    language: Language,
+) -> Result<(ShellKind, Vec<(PathBuf, bool)>)> {
+    let shell = shell.unwrap_or_else(ShellKind::detect);
+    let targets = resolve_profile_paths(shell, profile_override, language)?;
+    let mut statuses = Vec::with_capacity(targets.len());
+    for path in targets {
+        let installed = fs::read_to_string(&path).is_ok_and(|content| {
+            content.lines().any(|line| {
+                let trimmed = line.trim();
+                trimmed == BEGIN_MARKER || trimmed == LEGACY_BEGIN_MARKER
+            })
+        });
+        statuses.push((path, installed));
+    }
+    Ok((shell, statuses))
 }
 
 pub fn default_agents() -> Vec<String> {

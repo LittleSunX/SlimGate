@@ -1304,3 +1304,101 @@ routes:
     assert!(std::path::Path::new(&parsed_blobs[0]).is_file());
     Ok(())
 }
+
+#[tokio::test]
+async fn provider_extra_headers_and_bridged_reasoning_passthrough() -> anyhow::Result<()> {
+    let observed_headers = Arc::new(Mutex::new(HeaderMap::new()));
+    let observed_body = Arc::new(Mutex::new(Value::Null));
+    let upstream = serve(Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let observed_headers = observed_headers.clone();
+            let observed_body = observed_body.clone();
+            move |request: Request| async move {
+                let (parts, body) = request.into_parts();
+                *observed_headers.lock().unwrap() = parts.headers;
+                let bytes = to_bytes(body, 64 * 1024).await.unwrap();
+                *observed_body.lock().unwrap() = serde_json::from_slice(&bytes).unwrap();
+                sse(concat!(
+                    "data: {\"id\":\"or-99\",\"choices\":[{\"delta\":{\"reasoning\":\"Inspecting code...\"}}]}\n\n",
+                    "data: {\"id\":\"or-99\",\"choices\":[{\"delta\":{\"content\":\"Ready.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"id\":\"or-99\",\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":20}}\n\n",
+                    "data: [DONE]\n\n"
+                ))
+            }
+        }),
+    ))
+    .await;
+
+    let yaml = format!(
+        "
+providers:
+  - name: openrouter
+    protocol: openai
+    base_url: '{}'
+    api_key: 'or-api-key'
+    extra_headers:
+      HTTP-Referer: 'https://slim.dev'
+      X-Title: 'Slim Proxy'
+      X-Tenant-Id: 'team-alpha'
+    model_map:
+      claude-sonnet-4-6: deepseek/deepseek-r1
+routes:
+  - match_model: 'claude-*'
+    providers: [openrouter]
+",
+        upstream.url("")
+    );
+
+    let data = tempfile::tempdir()?;
+    let runtime = slim::proxy::Runtime::new(
+        Config::from_yaml(&yaml)?,
+        data.path().to_owned(),
+        None,
+        None,
+    )?;
+    let proxy = serve(runtime.app()).await;
+
+    let req = serde_json::json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 512,
+        "stream": true,
+        "thinking": { "type": "enabled", "budget_tokens": 6000 },
+        "messages": [
+            { "role": "user", "content": "Hello" },
+            { "role": "assistant", "content": [
+                { "type": "thinking", "thinking": "Prior thought" },
+                { "type": "text", "text": "Hi" }
+            ]},
+            { "role": "user", "content": "Continue" }
+        ]
+    });
+    let resp = client()
+        .post(proxy.url("/v1/messages"))
+        .header("content-type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .header("x-api-key", "client-key")
+        .body(req.to_string())
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_text = resp.text().await?;
+    assert!(body_text.contains("\"type\":\"thinking\""), "{body_text}");
+    assert!(
+        body_text.contains("\"thinking\":\"Inspecting code...\""),
+        "{body_text}"
+    );
+    assert!(body_text.contains("\"text\":\"Ready.\""), "{body_text}");
+
+    let headers = observed_headers.lock().unwrap().clone();
+    assert_eq!(headers["authorization"], "Bearer or-api-key");
+    assert_eq!(headers["http-referer"], "https://slim.dev");
+    assert_eq!(headers["x-title"], "Slim Proxy");
+    assert_eq!(headers["x-tenant-id"], "team-alpha");
+
+    let sent = observed_body.lock().unwrap().clone();
+    assert_eq!(sent["model"], "deepseek/deepseek-r1");
+    assert_eq!(sent["reasoning_effort"], "medium");
+    assert_eq!(sent["messages"][1]["reasoning_content"], "Prior thought");
+    Ok(())
+}

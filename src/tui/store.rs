@@ -5,6 +5,7 @@ use rusqlite::{Connection, OpenFlags, ToSql};
 
 pub(super) struct Dashboard {
     pub totals: Totals,
+    pub today_cost_usd: f64,
     pub channels: Vec<Channel>,
     pub models: Vec<ModelCost>,
     pub recent: Vec<Recent>,
@@ -85,7 +86,7 @@ impl<'a> DashboardReader<'a> {
         }
     }
 
-    pub(super) fn read(&mut self, session: Option<&str>) -> Result<Option<Dashboard>> {
+    pub(super) fn read(&mut self, session: Option<&str>, days: u32) -> Result<Option<Dashboard>> {
         if self.database.is_none() {
             if !self.path.try_exists()? {
                 return Ok(None);
@@ -99,7 +100,7 @@ impl<'a> DashboardReader<'a> {
             database.pragma_update(None, "query_only", true)?;
             self.database = Some(database);
         }
-        let result = read_dashboard(self.database.as_mut().unwrap(), session);
+        let result = read_dashboard(self.database.as_mut().unwrap(), session, days.max(1));
         if result.is_err() {
             self.database = None;
         }
@@ -107,13 +108,27 @@ impl<'a> DashboardReader<'a> {
     }
 }
 
-fn read_dashboard(database: &mut Connection, session: Option<&str>) -> rusqlite::Result<Dashboard> {
+fn read_dashboard(
+    database: &mut Connection,
+    session: Option<&str>,
+    days: u32,
+) -> rusqlite::Result<Dashboard> {
     let transaction = database.transaction()?;
-    let midnight: i64 = transaction.query_row(
+    let today_cutoff: i64 = transaction.query_row(
         "SELECT unixepoch('now', 'localtime', 'start of day', 'utc')",
         [],
         |row| row.get(0),
     )?;
+    let window_cutoff = if days <= 1 {
+        today_cutoff
+    } else {
+        let offset = format!("-{} days", days.saturating_sub(1));
+        transaction.query_row(
+            "SELECT unixepoch('now', 'localtime', 'start of day', ?1, 'utc')",
+            [offset],
+            |row| row.get(0),
+        )?
+    };
     // A standalone dashboard may open a database written by an older proxy.
     let cancelled = if crate::telemetry::has_cancelled_column(&transaction)? {
         "cancelled"
@@ -125,14 +140,24 @@ fn read_dashboard(database: &mut Connection, session: Option<&str>) -> rusqlite:
     } else {
         "NULL"
     };
-    let totals = read_totals(&transaction, midnight, session, cancelled)?;
-    let channels = read_channels(&transaction, midnight, cancelled)?;
-    let models = read_models(&transaction, midnight, session)?;
+    let totals = read_totals(&transaction, window_cutoff, session, cancelled)?;
+    let today_cost_usd = if session.is_none() && days <= 1 {
+        totals.cost_usd.unwrap_or(0.0)
+    } else {
+        transaction.query_row(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM requests WHERE recorded_at >= ?1",
+            [today_cutoff],
+            |row| row.get(0),
+        )?
+    };
+    let channels = read_channels(&transaction, window_cutoff, cancelled)?;
+    let models = read_models(&transaction, window_cutoff, session)?;
     let recent = read_recent(&transaction, session, cancelled, blob_paths)?;
     let sessions = read_sessions(&transaction)?;
     transaction.commit()?;
     Ok(Dashboard {
         totals,
+        today_cost_usd,
         channels,
         models,
         recent,
@@ -410,7 +435,7 @@ mod tests {
         }
         assert!(directory.path().join("telemetry.sqlite3-wal").is_file());
         let mut reader = DashboardReader::new(&path);
-        let data = reader.read(Some("target"))?.unwrap();
+        let data = reader.read(Some("target"), 1)?.unwrap();
         assert_eq!(data.totals.attempts, 10);
         assert_eq!(data.recent.len(), 10);
         assert_eq!(data.channels.len(), 3);
@@ -441,7 +466,7 @@ mod tests {
             (offline.attempts, offline.failed, offline.p95_ms),
             (3, 2, Some(70))
         );
-        let today = reader.read(None)?.unwrap();
+        let today = reader.read(None, 1)?.unwrap();
         assert_eq!(today.totals.attempts, 24);
         assert_eq!(today.totals.unpriced, 0);
         assert!(today.models.len() >= 2);
@@ -454,12 +479,17 @@ mod tests {
                     && request.cancelled
                     && !request.failed)
         );
+        let week = reader.read(None, 7)?.unwrap();
+        assert_eq!(week.totals.attempts, 25);
+        assert!(week.totals.cost_usd.unwrap() > today.totals.cost_usd.unwrap());
+        assert!((week.today_cost_usd - today.totals.cost_usd.unwrap()).abs() < 1e-12);
+        assert!(week.channels.iter().any(|ch| ch.provider == "removed"));
         Connection::open(&path)?.execute_batch(
             "DROP TABLE live_provider_health;
              ALTER TABLE requests DROP COLUMN cancelled;
              ALTER TABLE requests DROP COLUMN blob_paths;",
         )?;
-        let history = reader.read(None)?.unwrap();
+        let history = reader.read(None, 1)?.unwrap();
         assert_eq!(history.channels.len(), 2);
         assert!(
             history

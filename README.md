@@ -173,7 +173,9 @@ slim top --session <SESSION_ID>
 | `slim stop` | 一键停止正在后台运行的代理 |
 | `slim stats [--days N\|--session ID] [--json]` | 快速打印今日、近 N 天或指定会话的费用、压缩、缓存与按模型费用统计 |
 | `slim wrap -- <COMMAND> [ARGS...]` | 启动临时代理并自动注入 API 地址运行指定 Agent，退出打印会话小结 |
-| `slim top [--session <ID>]` | 打开实时终端监控看板（支持请求明细查看、按模型费用聚合与交互式会话筛选） |
+| `slim top [--session <ID>]` | 打开实时终端监控看板（支持 `T` 键切换 1d/7d/30d 时间窗口、实时预算进度条、请求明细查看、按模型费用聚合与交互式会话筛选） |
+| `slim doctor [--probe] [--json]` | 一键自检配置文件、后台服务状态、Shell 集成、本地存储占用与只读 Agent 发现结果（加 `--probe` 可并发探测各上游实时连通性与延迟） |
+| `slim blobs <list\|show\|clean>` | 列出、按哈希/前缀查看或按天数/全部清理 `blobs/` 中的超长原始输出快照 |
 | `slim compress [FILE] [--dry-run] [--tool NAME] [--command CMD] [--protocol anthropic\|openai\|gemini] [--json]` | 本地调试工具输出或完整请求的压缩效果与逐规则命中明细（不写缓存与快照） |
 | `slim shell <install\|uninstall\|print>` | 安装、卸载或预览 PowerShell / Bash / Zsh 快捷包装函数 |
 
@@ -197,6 +199,7 @@ Slim 只处理工具返回中的文本内容，不改动系统提示词、用户
 | `strip_ansi` | 去除终端 ANSI 转义序列、回车覆写进度条噪音与多余连续空行 |
 | `collapse_test_pass` | 折叠 `cargo test` / `pytest` / `go test` / `jest` 等测试输出中的通过用例，保留失败详情与摘要 |
 | `collapse_build_logs` | 折叠 `cargo build`/`check`、`npm`/`pnpm`/`yarn`/`bun`、`pip`/`uv` 与 `docker build` 中的常规编译下载进度日志，保留报错、警告与构建摘要 |
+| `compact_lint_diagnostics` | 对 `tsc`、`eslint`、`ruff`、`flake8`、`mypy`、`pyright` 与 `cargo clippy` 的大段重复诊断按规则码聚类（每类保留前 3 条完整示例与独立报错，其余折叠为统计摘要并保留总计行） |
 | `filter_lockfile_diff` | 在 `git diff` 中省略 `package-lock.json`、`pnpm-lock.yaml`、`yarn.lock`、`Cargo.lock`、`poetry.lock`、`uv.lock`、`go.sum` 等常见 lockfile 变更内容 |
 | `compact_search_results` | 面向 `Grep` / `Glob` / `rg` / `find` 提取公共目录前缀（兼容 Unix 与 Windows 盘符路径），折叠超大文件列表与单文件高频刷屏匹配 |
 | `collapse_repeated_lines` | 将连续重复出现的日志行折叠为单行加重复次数标记 |
@@ -205,7 +208,7 @@ Slim 只处理工具返回中的文本内容，不改动系统提示词、用户
 | `truncate_json_array` | 对长度 ≥ 10 且元素结构一致的同质 JSON 数组保留首 3 项与尾 3 项（自动跳过含 `error`/`errors` 字段的对象数组） |
 | `head_tail_truncate` | 兜底首尾截断（保留头尾各 40% 字符），并在标记中附上 `blobs/` 原文快照路径 |
 
-可通过 `compression.enabled: false` 关闭全局压缩，或通过 `compression.save_overflow_blobs: false` 关闭原文落盘。
+可通过 `compression.enabled: false` 关闭全局压缩，通过 `compression.skip_tools`（支持 `*` 通配符，如 `["Read", "mcp__db__*"]`）让指定工具彻底绕过所有压缩规则（含兜底截断），或通过 `compression.save_overflow_blobs: false` 关闭原文落盘；已保存的原文快照可通过 `slim blobs list` / `slim blobs show <ID前缀>` / `slim blobs clean --days 7` 随时检索与清理。
 
 ### 本地调试压缩效果
 
@@ -244,6 +247,7 @@ compression:
     - strip_ansi
     - collapse_test_pass
     - collapse_build_logs
+    - compact_lint_diagnostics
     - filter_lockfile_diff
     - compact_search_results
     - collapse_repeated_lines
@@ -251,6 +255,7 @@ compression:
     - compact_mcp_json
     - truncate_json_array
     - head_tail_truncate
+  # skip_tools: ["Read", "mcp__db__*"]
 
 storage:
   blob_max_bytes: 1073741824       # 1 GiB
@@ -286,12 +291,12 @@ routes:
 ### 路由、跨协议转发、预算护栏与容错机制
 
 - **路由匹配与调度**：按 `routes` 声明顺序匹配 `match_model`（支持 `*` 通配符），先选出同协议匹配的上游，再按 `tier` 从小到大分层、同层内按 `weight` 做平滑加权轮询（SWRR）。省略 `routes` 时，所有兼容上游自动参与调度。
-- **Anthropic → OpenAI 跨协议透明转换**：针对 `POST /v1/messages`，可将 `protocol: openai` 上游直接写入 `claude-*` 路由作为主渠道或 Tier 2 `429` 兜底（也可在未配 Anthropic 上游时自动桥接）。Slim 会在压缩工具输出后将请求（含 `system`、`tools`、`tool_use`、`tool_result` 与图片块）转换为 OpenAI Chat Completions，并将流式 SSE / 非流式响应与工具调用实时转回标准 Anthropic 事件流；纯 OpenAI 上游时 `/v1/messages/count_tokens` 会自动在本地估算返回。
+- **Anthropic → OpenAI 跨协议透明转换**：针对 `POST /v1/messages`，可将 `protocol: openai` 上游直接写入 `claude-*` 路由作为主渠道或 Tier 2 `429` 兜底（也可在未配 Anthropic 上游时自动桥接）。Slim 会在压缩工具输出后将请求（含 `system`、`tools`、`tool_use`、`tool_result`、图片块、历史 `thinking` 块与面向推理模型的 `thinking` → `reasoning_effort`）转换为 OpenAI Chat Completions，并将流式 SSE / 非流式响应、工具调用与 `reasoning_content` / `reasoning` / `reasoning_details` 推理过程实时转回标准 Anthropic 事件流；纯 OpenAI 上游时 `/v1/messages/count_tokens` 会自动在本地估算返回。
 - **预算护栏与自动降级**：支持在配置中设置 `budget.daily_usd`（本地自然日累计上限）与 `budget.session_usd`（单会话累计上限），支持三种策略：
   - `warn`（默认）：超限后记录警告日志并在响应头附加 `x-slim-budget-action: warn` 与 `x-slim-budget-status`；
   - `fallback_tier`：超限后自动跳过低 Tier 主渠道，仅路由至 `tier >= budget.fallback_min_tier`（默认 `2`）的性价比备用渠道；
   - `block`：超限后直接返回 `429`，立即阻断后续请求消耗。
-- **模型名映射与路径拼接**：`model_map` 可在转发前重写上游模型名；`base_url` 已包含版本路径段（如 `/v1beta/openai`、`/api/paas/v4`）时直接追加接口路径，也可通过 `append_v1: true/false` 显式控制是否补 `/v1`。
+- **模型名映射、自定义请求头与路径拼接**：`model_map` 可在转发前重写上游模型名；`extra_headers` 支持为每个上游注入自定义请求头（如 OpenRouter `HTTP-Referer` / `X-Title`、租户标识或自定义网关鉴权头，支持 `${ENV_VAR}` 展开与 Debug 日志脱敏）；`base_url` 已包含版本路径段（如 `/v1beta/openai`、`/api/paas/v4`）时直接追加接口路径，也可通过 `append_v1: true/false` 显式控制是否补 `/v1`。
 - **凭据隔离**：每个上游支持通过 `api_key: '${ENV_VAR}'` 绑定独立密钥（Anthropic 使用 `x-api-key`，OpenAI 使用 `Authorization: Bearer`，Gemini 使用 `x-goog-api-key` 并自动剥离客户端 `?key=` 查询参数）；设置 `forward_client_auth: true` 时透传客户端鉴权头。
 - **首包前故障切换与熔断**：
   - `first_byte_timeout` 覆盖单次上游尝试的连接、响应头以及首个有效 SSE 事件。
@@ -317,7 +322,7 @@ slim --config config.deepseek.yaml start
 
 运行 `slim top` 可实时查看与交互排查三个区域（每秒刷新，支持代理退出后离线复盘）：
 
-1. **汇总栏**：当日（或选中会话累计）花费、上游请求次数、缺价用量计数、压缩字节缩减比与预估节省 Token/金额、缓存读取命中率。
+1. **汇总栏**：今日 / 近 7 天 / 近 30 天（或选中会话累计）花费、上游请求次数、缺价用量计数、压缩字节缩减比与预估节省 Token/金额、缓存读取命中率；当配置了 `budget.daily_usd` 或 `budget.session_usd` 时自动展示实时预算进度条（<80% 绿、80%–99% 黄、≥100% 红）。
 2. **渠道状态表 / 按模型费用聚合表（`M` / `Tab` 切换）**：
    - **上游渠道视图**：各上游实时健康状态（正常 / 冷却 / 熔断 / 探测；离线渠道显示 `—`）、尝试次数、错误率与 P95 响应延迟；
    - **按模型费用视图**：按模型聚合当前范围内的请求数、输入/输出 Token、缓存读取 Token、累计花费与预计节省金额。
@@ -329,6 +334,7 @@ slim --config config.deepseek.yaml start
   - `↑` / `↓`（或 `k` / `j`）：在最近请求列表中上下选择（在明细弹窗内直接切换相邻请求）
   - `Enter` / `D`：打开或关闭选中请求的完整明细弹窗（含 `blobs/` 快照路径）
   - `M` / `Tab`：在「上游渠道状态」与「按模型聚合费用」视图间切换
+  - `T`：在「今日（1d）」→「最近 7 天（7d）」→「最近 30 天（30d）」统计窗口间循环切换（未筛选单会话时生效）
   - `S` / `/`：打开交互式会话筛选器（支持直接输入关键词筛选会话，`Enter` 应用，`Esc` 取消，`C` 清除筛选）
   - `L`：实时切换简体中文 / 英文
   - `Q` / `Ctrl+C`：退出看板

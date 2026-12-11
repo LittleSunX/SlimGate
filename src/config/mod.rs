@@ -6,7 +6,10 @@ use std::{
     time::Duration,
 };
 
-use reqwest::{Url, header::HeaderValue};
+use reqwest::{
+    Url,
+    header::{HeaderName, HeaderValue},
+};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -93,11 +96,35 @@ pub struct Compression {
     pub structured_min_chars: usize,
     pub save_overflow_blobs: bool,
     pub rules: Vec<String>,
+    pub skip_tools: Vec<String>,
 }
 
 impl Compression {
     pub fn effective_structured_min_chars(&self) -> usize {
         self.structured_min_chars.min(self.min_chars)
+    }
+
+    pub fn should_skip_tool(&self, tool_name: Option<&str>) -> bool {
+        let Some(name) = tool_name.map(str::trim).filter(|n| !n.is_empty()) else {
+            return false;
+        };
+        let lower = name.to_ascii_lowercase();
+        let leaf = lower
+            .rsplit_once("__")
+            .or_else(|| lower.rsplit_once(':'))
+            .or_else(|| lower.rsplit_once('/'))
+            .map_or(lower.as_str(), |(_, tail)| tail);
+        self.skip_tools.iter().any(|pattern| {
+            let pat = pattern.trim().to_ascii_lowercase();
+            if pat.is_empty() {
+                return false;
+            }
+            if pat.contains("__") || pat.contains(':') || pat.contains('/') {
+                glob_matches(&pat, &lower)
+            } else {
+                glob_matches(&pat, &lower) || glob_matches(&pat, leaf)
+            }
+        })
     }
 }
 
@@ -112,6 +139,7 @@ impl Default for Compression {
                 .iter()
                 .map(|&name| name.into())
                 .collect(),
+            skip_tools: Vec::new(),
         }
     }
 }
@@ -190,11 +218,17 @@ pub struct Provider {
     pub weight: u32,
     pub tier: u32,
     pub model_map: BTreeMap<String, String>,
+    pub extra_headers: BTreeMap<String, String>,
     pub pricing: std::sync::Arc<BTreeMap<String, ModelPrice>>,
 }
 
 impl fmt::Debug for Provider {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .extra_headers
+            .keys()
+            .map(|name| (name.as_str(), "[redacted]"))
+            .collect();
         formatter
             .debug_struct("Provider")
             .field("name", &self.name)
@@ -206,8 +240,32 @@ impl fmt::Debug for Provider {
             .field("weight", &self.weight)
             .field("tier", &self.tier)
             .field("model_map", &self.model_map)
+            .field("extra_headers", &redacted_headers)
             .finish()
     }
+}
+
+/// Wildcard glob matcher supporting `*` anywhere in `pattern` without overlapping literal parts.
+pub fn glob_matches(pattern: &str, text: &str) -> bool {
+    let Some((prefix, rest)) = pattern.split_once('*') else {
+        return text == pattern;
+    };
+    let Some(text) = text.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some((middle, suffix)) = rest.rsplit_once('*') else {
+        return text.ends_with(rest);
+    };
+    let Some(mut remaining) = text.strip_suffix(suffix) else {
+        return false;
+    };
+    for part in middle.split('*') {
+        let Some(index) = remaining.find(part) else {
+            return false;
+        };
+        remaining = &remaining[index + part.len()..];
+    }
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,25 +276,7 @@ pub struct Route {
 
 impl Route {
     pub fn matches(&self, model: &str) -> bool {
-        let Some((prefix, rest)) = self.match_model.split_once('*') else {
-            return model == self.match_model;
-        };
-        let Some(model) = model.strip_prefix(prefix) else {
-            return false;
-        };
-        let Some((middle, suffix)) = rest.rsplit_once('*') else {
-            return model.ends_with(rest);
-        };
-        let Some(mut remaining) = model.strip_suffix(suffix) else {
-            return false;
-        };
-        for part in middle.split('*') {
-            let Some(index) = remaining.find(part) else {
-                return false;
-            };
-            remaining = &remaining[index + part.len()..];
-        }
-        true
+        glob_matches(&self.match_model, model)
     }
 }
 
@@ -367,6 +407,13 @@ impl Config {
                 )));
             }
         }
+        for pattern in &raw.compression.skip_tools {
+            if pattern.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "compression.skip_tools patterns must be nonempty".into(),
+                ));
+            }
+        }
         raw.storage.validate()?;
         raw.budget.validate()?;
 
@@ -421,6 +468,8 @@ struct RawProvider {
     #[serde(default)]
     model_map: BTreeMap<String, String>,
     #[serde(default)]
+    extra_headers: BTreeMap<String, String>,
+    #[serde(default)]
     pricing: BTreeMap<String, ModelPrice>,
 }
 
@@ -433,7 +482,8 @@ impl RawProvider {
         self,
         env_value: &mut impl FnMut(&str) -> Option<String>,
     ) -> Result<Provider, ConfigError> {
-        let invalid = |reason| ConfigError::Invalid(format!("provider {:?} {reason}", self.name));
+        let invalid =
+            |reason: &str| ConfigError::Invalid(format!("provider {:?} {reason}", self.name));
         if self.name.is_empty() || self.name.trim() != self.name {
             return Err(invalid(
                 "must have a nonempty name without surrounding whitespace",
@@ -483,7 +533,7 @@ impl RawProvider {
             .api_key
             .as_deref()
             .map(|template| {
-                let key = expand_key(template, &self.name, env_value)?;
+                let key = expand_env_template(template, &self.name, "api_key", env_value)?;
                 if key.trim().is_empty() || HeaderValue::from_str(&key).is_err() {
                     return Err(invalid(
                         "requires a nonempty api_key valid as an HTTP header value",
@@ -492,6 +542,43 @@ impl RawProvider {
                 Ok(key)
             })
             .transpose()?;
+
+        let mut extra_headers = BTreeMap::new();
+        let mut seen_headers = HashSet::new();
+        for (name, template) in self.extra_headers {
+            if name.is_empty() || name.trim() != name {
+                return Err(invalid(
+                    "requires nonempty extra_headers names without surrounding whitespace",
+                ));
+            }
+            let parsed_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                invalid(&format!(
+                    "has invalid HTTP header name {name:?} in extra_headers"
+                ))
+            })?;
+            if is_forbidden_extra_header(parsed_name.as_str()) {
+                return Err(invalid(&format!(
+                    "cannot set hop-by-hop or framing header {name:?} in extra_headers"
+                )));
+            }
+            if !seen_headers.insert(parsed_name.as_str().to_owned()) {
+                return Err(invalid(&format!(
+                    "sets duplicate header {name:?} in extra_headers"
+                )));
+            }
+            let value = expand_env_template(
+                &template,
+                &self.name,
+                &format!("extra_headers.{name}"),
+                env_value,
+            )?;
+            if value.trim().is_empty() || HeaderValue::from_str(&value).is_err() {
+                return Err(invalid(&format!(
+                    "requires a nonempty valid HTTP header value for extra_headers.{name}"
+                )));
+            }
+            extra_headers.insert(name, value);
+        }
 
         Ok(Provider {
             name: self.name,
@@ -503,6 +590,7 @@ impl RawProvider {
             weight: self.weight,
             tier: self.tier,
             model_map: self.model_map,
+            extra_headers,
             pricing: self.pricing.into(),
         })
     }
@@ -579,14 +667,32 @@ fn parse_duration(value: &str) -> Result<Duration, ConfigError> {
         .ok_or_else(invalid)
 }
 
-fn expand_key(
+fn is_forbidden_extra_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    )
+}
+
+fn expand_env_template(
     template: &str,
     provider: &str,
+    field: &str,
     env_value: &mut impl FnMut(&str) -> Option<String>,
 ) -> Result<String, ConfigError> {
     let invalid = || {
         ConfigError::Invalid(format!(
-            "provider {provider:?} has an invalid api_key environment placeholder"
+            "provider {provider:?} has an invalid {field} environment placeholder"
         ))
     };
     let mut expanded = String::with_capacity(template.len());
@@ -746,5 +852,65 @@ mod tests {
         assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
         assert!(parse_duration("0s").is_err());
         assert!(parse_duration("3000000000000000000h").is_err());
+    }
+
+    #[test]
+    fn validates_and_redacts_provider_extra_headers() {
+        let yaml = format!(
+            "{MINIMAL_YAML}    extra_headers:\n      HTTP-Referer: 'https://slim.local'\n      X-Custom-Token: 'Bearer ${{CUSTOM_TOKEN}}'\n"
+        );
+        let config = Config::parse(&yaml, |name| {
+            (name == "CUSTOM_TOKEN").then(|| "top-secret-header-val".into())
+        })
+        .unwrap();
+        assert_eq!(
+            config.providers[0]
+                .extra_headers
+                .get("HTTP-Referer")
+                .map(String::as_str),
+            Some("https://slim.local")
+        );
+        assert_eq!(
+            config.providers[0]
+                .extra_headers
+                .get("X-Custom-Token")
+                .map(String::as_str),
+            Some("Bearer top-secret-header-val")
+        );
+        let debug = format!("{config:?}");
+        assert!(debug.contains("X-Custom-Token"));
+        assert!(!debug.contains("top-secret-header-val"));
+
+        for bad in [
+            "    extra_headers:\n      Host: 'evil.example'\n",
+            "    extra_headers:\n      Content-Length: '12'\n",
+            "    extra_headers:\n      X-Title: 'a'\n      x-title: 'b'\n",
+            "    extra_headers:\n      'Bad Header': 'value'\n",
+            "    extra_headers:\n      X-Missing: '${MISSING_ENV_VAR}'\n",
+        ] {
+            let err = Config::parse(&format!("{MINIMAL_YAML}{bad}"), |_| None).unwrap_err();
+            assert!(!err.to_string().is_empty());
+        }
+
+        let skip_cfg = Config::from_yaml(&format!(
+            "{MINIMAL_YAML}compression:\n  skip_tools: ['Read', 'mcp__db__*']\n"
+        ))
+        .unwrap();
+        assert!(skip_cfg.compression.should_skip_tool(Some("Read")));
+        assert!(skip_cfg.compression.should_skip_tool(Some("builtin:read")));
+        assert!(
+            skip_cfg
+                .compression
+                .should_skip_tool(Some("mcp__db__query"))
+        );
+        assert!(!skip_cfg.compression.should_skip_tool(Some("Bash")));
+        assert!(
+            Config::from_yaml(&format!(
+                "{MINIMAL_YAML}compression:\n  skip_tools: ['  ']\n"
+            ))
+            .unwrap_err()
+            .to_string()
+            .contains("skip_tools")
+        );
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use serde_json::{Map, Value, json};
 
@@ -72,7 +72,90 @@ pub(crate) fn anthropic_to_openai_chat(
         out.insert("tool_choice".into(), converted);
     }
 
+    if supports_reasoning_effort(upstream_model)
+        && let Some(effort) = translate_anthropic_reasoning_effort(obj)
+    {
+        out.insert("reasoning_effort".into(), Value::String(effort.into()));
+    }
+
     Ok(Value::Object(out))
+}
+
+fn supports_reasoning_effort(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    lower.contains('/')
+        || base == "o1"
+        || base.starts_with("o1-")
+        || base == "o3"
+        || base.starts_with("o3-")
+        || base == "o4"
+        || base.starts_with("o4-")
+        || base.starts_with("gpt-5")
+        || base.contains("reasoner")
+        || base.contains("thinking")
+        || base.contains("qwq")
+        || base.starts_with("grok-3-mini")
+        || base.contains("-r1")
+        || base.ends_with("r1")
+}
+
+fn translate_anthropic_reasoning_effort(obj: &Map<String, Value>) -> Option<&'static str> {
+    if let Some(effort) = obj
+        .get("output_config")
+        .and_then(|cfg| cfg.get("effort"))
+        .and_then(Value::as_str)
+    {
+        return match effort {
+            "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" | "max" => Some("high"),
+            _ => None,
+        };
+    }
+    let thinking = obj.get("thinking")?.as_object()?;
+    match thinking.get("type").and_then(Value::as_str) {
+        Some("enabled") => {
+            let budget = thinking
+                .get("budget_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(4096);
+            if budget <= 2048 {
+                Some("low")
+            } else if budget <= 10240 {
+                Some("medium")
+            } else {
+                Some("high")
+            }
+        }
+        Some("adaptive") => Some("medium"),
+        _ => None,
+    }
+}
+
+fn extract_reasoning_text(obj: &Value) -> Option<Cow<'_, str>> {
+    for key in ["reasoning_content", "reasoning"] {
+        if let Some(text) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(Cow::Borrowed(text));
+        }
+    }
+    let details = obj.get("reasoning_details").and_then(Value::as_array)?;
+    let mut joined = String::new();
+    for item in details {
+        if let Some(text) = item
+            .get("text")
+            .or_else(|| item.get("summary"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            joined.push_str(text);
+        }
+    }
+    (!joined.is_empty()).then_some(Cow::Owned(joined))
 }
 
 fn extract_system_text(system: &Value) -> Option<String> {
@@ -120,10 +203,20 @@ fn translate_anthropic_message(message: &Value, out: &mut Vec<Value>) {
 
 fn translate_assistant_blocks(blocks: &[Value], out: &mut Vec<Value>) {
     let mut texts = Vec::new();
+    let mut reasoning_parts = Vec::new();
     let mut tool_calls = Vec::new();
 
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
+            Some("thinking") => {
+                if let Some(thinking) = block
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    reasoning_parts.push(thinking);
+                }
+            }
             Some("text") => {
                 if let Some(text) = block.get("text").and_then(Value::as_str) {
                     texts.push(text);
@@ -151,6 +244,12 @@ fn translate_assistant_blocks(blocks: &[Value], out: &mut Vec<Value>) {
 
     let mut msg = Map::new();
     msg.insert("role".into(), Value::String("assistant".into()));
+    if !reasoning_parts.is_empty() {
+        msg.insert(
+            "reasoning_content".into(),
+            Value::String(reasoning_parts.join("\n")),
+        );
+    }
     let text = texts.join("");
     if !text.is_empty() || tool_calls.is_empty() {
         msg.insert("content".into(), Value::String(text));
@@ -290,11 +389,7 @@ pub(crate) fn openai_chat_to_anthropic_response(
     let mut has_tool_use = false;
 
     if let Some(message) = choice.and_then(|c| c.get("message")) {
-        if let Some(reasoning) = message
-            .get("reasoning_content")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(reasoning) = extract_reasoning_text(message) {
             content.push(json!({ "type": "thinking", "thinking": reasoning }));
         }
         match message.get("content") {
@@ -597,11 +692,7 @@ impl OpenAiToAnthropicSseTranslator {
             return;
         };
 
-        if let Some(reasoning) = delta
-            .get("reasoning_content")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(reasoning) = extract_reasoning_text(delta) {
             let index = match self.open_block {
                 Some(OpenBlock::Thinking(idx)) => idx,
                 _ => {
@@ -907,5 +998,84 @@ mod tests {
         assert!(text.contains("\"input_json_delta\""), "{text}");
         assert!(text.contains("\"stop_reason\":\"tool_use\""), "{text}");
         assert!(text.contains("event: message_stop"), "{text}");
+    }
+
+    #[test]
+    fn translates_thinking_blocks_and_reasoning_variants_both_ways() {
+        let req = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 2048,
+            "thinking": { "type": "enabled", "budget_tokens": 12000 },
+            "messages": [
+                {"role": "user", "content": "Inspect main.rs"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Need to open src/main.rs first."},
+                    {"type": "tool_use", "id": "toolu_r1", "name": "Read", "input": {"path": "src/main.rs"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_r1", "content": "fn main() {}"}
+                ]}
+            ]
+        });
+
+        let to_reasoner = anthropic_to_openai_chat(&req, "deepseek-reasoner").unwrap();
+        assert_eq!(to_reasoner["reasoning_effort"], "high");
+        assert_eq!(
+            to_reasoner["messages"][1]["reasoning_content"],
+            "Need to open src/main.rs first."
+        );
+
+        let to_chat = anthropic_to_openai_chat(&req, "gpt-4o").unwrap();
+        assert!(to_chat.get("reasoning_effort").is_none());
+        assert_eq!(
+            to_chat["messages"][1]["reasoning_content"],
+            "Need to open src/main.rs first."
+        );
+
+        let openrouter_non_stream = json!({
+            "id": "or-1",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "reasoning": "Step 1: check config.",
+                    "content": "All set."
+                }
+            }],
+            "usage": { "prompt_tokens": 100, "completion_tokens": 30 }
+        });
+        let translated: Value = serde_json::from_slice(
+            &openai_chat_to_anthropic_response(
+                &serde_json::to_vec(&openrouter_non_stream).unwrap(),
+                "claude-sonnet-4-6",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(translated["content"][0]["type"], "thinking");
+        assert_eq!(
+            translated["content"][0]["thinking"],
+            "Step 1: check config."
+        );
+        assert_eq!(translated["content"][1]["type"], "text");
+        assert_eq!(translated["content"][1]["text"], "All set.");
+
+        let mut sse = OpenAiToAnthropicSseTranslator::new("claude-sonnet-4-6".into());
+        let mut combined = Vec::new();
+        for chunk in [
+            b"data: {\"id\":\"or-2\",\"choices\":[{\"delta\":{\"reasoning\":\"Thinking... \"}}]}\n\n".as_slice(),
+            b"data: {\"id\":\"or-2\",\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Done.\"}]}}]}\n\n".as_slice(),
+            b"data: {\"id\":\"or-2\",\"choices\":[{\"delta\":{\"content\":\"Answer.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".as_slice(),
+        ] {
+            combined.extend_from_slice(&sse.push(chunk));
+        }
+        combined.extend_from_slice(&sse.finish());
+        let text = String::from_utf8(combined).unwrap();
+        assert!(text.contains("\"type\":\"thinking\""), "{text}");
+        assert!(text.contains("\"thinking\":\"Thinking... \""), "{text}");
+        assert!(text.contains("\"type\":\"thinking_delta\""), "{text}");
+        assert!(text.contains("\"thinking\":\"Done.\""), "{text}");
+        assert!(text.contains("\"type\":\"text_delta\""), "{text}");
+        assert!(text.contains("\"text\":\"Answer.\""), "{text}");
     }
 }

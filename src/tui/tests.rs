@@ -5,9 +5,10 @@ use ratatui::{
 };
 
 use super::{
-    KeyAction, Language, MiddleTab, Overlay, UiState, draw, handle_key,
+    KeyAction, Language, MiddleTab, Overlay, TimeRange, UiState, draw, handle_key,
     store::{Channel, Dashboard, ModelCost, Recent, SessionSummary, Totals},
 };
+use crate::config::{Budget, BudgetAction};
 
 fn sample_dashboard() -> Dashboard {
     Dashboard {
@@ -22,6 +23,7 @@ fn sample_dashboard() -> Dashboard {
             prompt_tokens: 1_000,
             cache_read: 250,
         },
+        today_cost_usd: 8.5,
         channels: vec![Channel {
             provider: "upstream".into(),
             health: Some("cooldown".into()),
@@ -250,4 +252,73 @@ fn supports_request_detail_models_tab_and_interactive_session_filter() {
         KeyAction::RefreshNow
     );
     assert_eq!(state.session, None);
+}
+
+#[test]
+fn toggles_time_range_and_renders_live_budget_progress_bar() {
+    let data = sample_dashboard();
+    let budget = Budget {
+        daily_usd: Some(10.0),
+        session_usd: Some(2.0),
+        action: BudgetAction::FallbackTier,
+        fallback_min_tier: 2,
+    };
+    let mut state = UiState::new(None, Some(budget));
+    state.sync_with_dashboard(&data);
+    let mut lang = Language::English;
+
+    assert_eq!(state.time_range, TimeRange::Today);
+    assert_eq!(
+        handle_key(
+            &mut state,
+            &mut lang,
+            press(KeyCode::Char('t')),
+            Some(&data)
+        ),
+        KeyAction::RefreshNow
+    );
+    assert_eq!(state.time_range, TimeRange::Days7);
+
+    let wrapped = Ok(Some(sample_dashboard()));
+    let mut terminal = Terminal::new(TestBackend::new(86, 20)).unwrap();
+    terminal
+        .draw(|frame| draw(frame, &wrapped, &state, Language::English))
+        .unwrap();
+    let en = render_text(&terminal);
+    assert!(en.contains("Last7days"), "{en}");
+    assert!(en.contains("Dailybudget"), "{en}");
+    assert!(en.contains("85%"), "{en}");
+    assert!(en.contains("$8.50/$10.00"), "{en}");
+    assert!(en.contains("fallback"), "{en}");
+
+    assert_eq!(
+        handle_key(
+            &mut state,
+            &mut lang,
+            press(KeyCode::Char('T')),
+            Some(&data)
+        ),
+        KeyAction::RefreshNow
+    );
+    assert_eq!(state.time_range, TimeRange::Days30);
+    terminal.clear().unwrap();
+    terminal
+        .draw(|frame| draw(frame, &wrapped, &state, Language::SimplifiedChinese))
+        .unwrap();
+    let zh = render_text(&terminal);
+    assert!(zh.contains("最近30天"), "{zh}");
+    assert!(zh.contains("今日预算"), "{zh}");
+    assert!(zh.contains("85%"), "{zh}");
+    assert!(zh.contains("降级"), "{zh}");
+
+    assert_eq!(
+        handle_key(
+            &mut state,
+            &mut lang,
+            press(KeyCode::Char('t')),
+            Some(&data)
+        ),
+        KeyAction::RefreshNow
+    );
+    assert_eq!(state.time_range, TimeRange::Today);
 }
